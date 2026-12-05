@@ -63,65 +63,50 @@
   "Data or script extension accepted for structural config markers.")
 
 (defconst eglotx-presets--graphql-only
-  '(:textDocument/didOpen
-    :textDocument/didChange
-    :textDocument/didClose
-    :textDocument/didSave
-    :workspace/didChangeConfiguration
-    :workspace/didChangeWatchedFiles
-    :workspace/configuration
-    :textDocument/completion
-    :completionItem/resolve
-    :textDocument/hover
-    :textDocument/definition
-    :textDocument/references
-    :textDocument/documentSymbol
-    :workspace/symbol
-    :textDocument/codeAction
-    :codeAction/resolve
-    :textDocument/diagnostic
-    :workspace/diagnostic)
+  (append
+   eglotx-presets--sync-methods
+   '(:textDocument/completion
+     :completionItem/resolve
+     :textDocument/hover
+     :textDocument/definition
+     :textDocument/references
+     :textDocument/documentSymbol
+     :workspace/symbol
+     :textDocument/codeAction
+     :codeAction/resolve
+     :textDocument/diagnostic
+     :workspace/diagnostic))
   "Methods used by GraphQL Language Service in bundled contacts.")
 
 (defconst eglotx-presets--angular-only
-  '(:textDocument/didOpen
-    :textDocument/didChange
-    :textDocument/didClose
-    :textDocument/didSave
-    :workspace/didChangeConfiguration
-    :workspace/didChangeWatchedFiles
-    :workspace/configuration
-    :textDocument/completion
-    :completionItem/resolve
-    :textDocument/hover
-    :textDocument/signatureHelp
-    :textDocument/definition
-    :textDocument/typeDefinition
-    :textDocument/references
-    :textDocument/implementation
-    :textDocument/codeAction
-    :codeAction/resolve
-    :textDocument/rename
-    :textDocument/prepareRename
-    :textDocument/diagnostic
-    :workspace/executeCommand)
+  (append
+   eglotx-presets--sync-methods
+   '(:textDocument/completion
+     :completionItem/resolve
+     :textDocument/hover
+     :textDocument/signatureHelp
+     :textDocument/definition
+     :textDocument/typeDefinition
+     :textDocument/references
+     :textDocument/implementation
+     :textDocument/codeAction
+     :codeAction/resolve
+     :textDocument/rename
+     :textDocument/prepareRename
+     :textDocument/diagnostic
+     :workspace/executeCommand))
   "Angular-aware methods allowed alongside TypeScript Language Server.")
 
 (defconst eglotx-presets--biome-addon-only
-  '(:textDocument/didOpen
-    :textDocument/didChange
-    :textDocument/didClose
-    :textDocument/didSave
-    :workspace/didChangeConfiguration
-    :workspace/didChangeWatchedFiles
-    :workspace/configuration
-    :textDocument/codeAction
-    :codeAction/resolve
-    :workspace/executeCommand
-    :textDocument/formatting
-    :textDocument/rangeFormatting
-    :textDocument/diagnostic
-    :workspace/diagnostic)
+  (append
+   eglotx-presets--sync-methods
+   '(:textDocument/codeAction
+     :codeAction/resolve
+     :workspace/executeCommand
+     :textDocument/formatting
+     :textDocument/rangeFormatting
+     :textDocument/diagnostic
+     :workspace/diagnostic))
   "Lint and format methods Biome may own beside a structural primary.")
 
 (defconst eglotx-presets--biome-embedded-partial-only
@@ -133,41 +118,31 @@
   "Safe Biome methods for an embedded language in partial-support mode.")
 
 (defconst eglotx-presets--eslint-addon-only
-  '(:textDocument/didOpen
-    :textDocument/didChange
-    :textDocument/didClose
-    :textDocument/didSave
-    :workspace/didChangeConfiguration
-    :workspace/didChangeWatchedFiles
-    :workspace/didChangeWorkspaceFolders
-    :workspace/configuration
-    :textDocument/codeAction
-    :codeAction/resolve
-    :textDocument/diagnostic
-    :workspace/diagnostic
-    :workspace/executeCommand)
+  (append
+   eglotx-presets--sync-methods
+   '(:workspace/didChangeWorkspaceFolders
+     :textDocument/codeAction
+     :codeAction/resolve
+     :textDocument/diagnostic
+     :workspace/diagnostic
+     :workspace/executeCommand))
   "Methods owned by an ESLint backend beside a structural primary.")
 
 (defconst eglotx-presets--tailwind-embedded-only
-  '(:textDocument/didOpen
-    :textDocument/didChange
-    :textDocument/didClose
-    :textDocument/didSave
-    :workspace/didChangeConfiguration
-    :workspace/didChangeWatchedFiles
-    :workspace/didChangeWorkspaceFolders
-    :workspace/configuration
-    :textDocument/completion
-    :completionItem/resolve
-    :textDocument/hover
-    :textDocument/codeAction
-    :codeAction/resolve
-    :textDocument/documentColor
-    :textDocument/colorPresentation
-    :textDocument/codeLens
-    :textDocument/documentLink
-    :textDocument/diagnostic
-    :workspace/diagnostic)
+  (append
+   eglotx-presets--sync-methods
+   '(:workspace/didChangeWorkspaceFolders
+     :textDocument/completion
+     :completionItem/resolve
+     :textDocument/hover
+     :textDocument/codeAction
+     :codeAction/resolve
+     :textDocument/documentColor
+     :textDocument/colorPresentation
+     :textDocument/codeLens
+     :textDocument/documentLink
+     :textDocument/diagnostic
+     :workspace/diagnostic))
   "Methods owned by Tailwind beside an embedded-language primary.")
 
 (defconst eglotx-presets--javascript-typescript-entry
@@ -275,60 +250,53 @@
       (string-prefix-p "@eslint/" name)
       (string-prefix-p "@typescript-eslint/" name)))
 
-(defun eglotx-presets--tailwind-dependency-p (name)
-  "Return non-nil when package NAME indicates Tailwind CSS use."
-  ;; Official v4 integrations install the core package too.  Do not treat
-  ;; arbitrary @tailwindcss/* packages as project intent: plugins such as
-  ;; @tailwindcss/typography can appear without defining a Tailwind project.
-  (string= name "tailwindcss"))
-
-(defun eglotx-presets--biome-dependency-p (name)
-  "Return non-nil when package NAME is Biome's official package."
-  (string= name "@biomejs/biome"))
-
 (defun eglotx-presets--manifest-dependency-p (manifest predicate)
-  "Return non-nil when MANIFEST has a dependency satisfying PREDICATE."
+  "Return non-nil when MANIFEST has a dependency satisfying PREDICATE.
+PREDICATE may be an exact package-name string or a predicate function."
   (catch 'found
     (dolist (section '("dependencies" "devDependencies" "peerDependencies"
                        "optionalDependencies"))
       (let ((dependencies (gethash section manifest)))
         (when (hash-table-p dependencies)
-          (maphash (lambda (name _version)
-                     (when (funcall predicate name)
-                       (throw 'found t)))
-                   dependencies))))
+          (if (stringp predicate)
+              (unless (eq (gethash predicate dependencies
+                                   eglotx-presets--cache-miss)
+                          eglotx-presets--cache-miss)
+                (throw 'found t))
+            (maphash (lambda (name _version)
+                       (when (funcall predicate name)
+                         (throw 'found t)))
+                     dependencies)))))
     nil))
-
-(defun eglotx-presets--script-config-name-p (name)
-  "Return non-nil when NAME has a JavaScript/TypeScript extension."
-  (when-let* ((extension (file-name-extension name)))
-    (string-match-p eglotx-presets--script-extension-regexp extension)))
 
 (defun eglotx-presets--eslint-marker-p (name &optional config-only)
   "Return non-nil when file NAME indicates ESLint use.
 
 When CONFIG-ONLY is non-nil, exclude the legacy ignore-only signal."
-  (or (string= name ".eslintrc")
-      (and (not config-only) (string= name ".eslintignore"))
-      (and (string-prefix-p ".eslintrc." name)
-           (when-let* ((extension (file-name-extension name)))
+  (let ((extension (file-name-extension name)))
+    (or (string= name ".eslintrc")
+        (and (not config-only) (string= name ".eslintignore"))
+        (and extension
+             (string-prefix-p ".eslintrc." name)
              (string-match-p
-              eglotx-presets--eslint-legacy-extension-regexp extension)))
-      (and (eglotx-presets--script-config-name-p name)
-           (let ((segments (eglotx-presets--config-name-segments name)))
-             (and (eglotx-presets--keyword-segment-p "eslint" segments)
-                  (member "config" segments))))))
+              eglotx-presets--eslint-legacy-extension-regexp extension))
+        (and extension
+             (string-match-p eglotx-presets--script-extension-regexp extension)
+             (let ((segments (eglotx-presets--config-name-segments name)))
+               (and (member "eslint" segments)
+                    (member "config" segments)))))))
 
 (defun eglotx-presets--tailwind-v3-marker-p (name)
   "Return non-nil when file NAME indicates a legacy Tailwind config."
-  (and (eglotx-presets--script-config-name-p name)
-       (let ((segments (eglotx-presets--config-name-segments name)))
-         (and (or (eglotx-presets--keyword-segment-p "tailwind" segments)
-                  (eglotx-presets--keyword-segment-p
-                   "tailwindcss" segments))
-              (or (equal segments '("tailwind"))
-                  (equal segments '("tailwindcss"))
-                  (member "config" segments))))))
+  (when-let* ((extension (file-name-extension name))
+              ((string-match-p
+                eglotx-presets--script-extension-regexp extension))
+              (segments (eglotx-presets--config-name-segments name)))
+    (and (or (member "tailwind" segments)
+             (member "tailwindcss" segments))
+         (or (equal segments '("tailwind"))
+             (equal segments '("tailwindcss"))
+             (member "config" segments)))))
 
 (defun eglotx-presets--biome-marker-p (name)
   "Return non-nil when file NAME is structurally a Biome config."
@@ -345,8 +313,7 @@ When CONFIG-ONLY is non-nil, exclude the legacy ignore-only signal."
              (string-match-p eglotx-presets--config-extension-regexp
                              extension)
              (or (string-prefix-p ".graphqlrc." name)
-                 (and (eglotx-presets--keyword-segment-p
-                       "graphql" segments)
+                 (and (member "graphql" segments)
                       (member "config" segments)))))))
 
 (defun eglotx-presets--graphql-config-directory (context)
@@ -356,9 +323,8 @@ When CONFIG-ONLY is non-nil, exclude the legacy ignore-only signal."
       (when-let* ((manifest
                    (eglotx-presets--read-json
                     context (expand-file-name "package.json" directory))))
-        (let* ((missing (make-symbol "missing"))
-               (value (gethash "graphql" manifest missing)))
-          (unless (or (eq value missing)
+        (let ((value (gethash "graphql" manifest eglotx-presets--cache-miss)))
+          (unless (or (eq value eglotx-presets--cache-miss)
                       (null value)
                       (eq value :json-false))
             (throw 'intent directory))))
@@ -373,73 +339,61 @@ When CONFIG-ONLY is non-nil, exclude the legacy ignore-only signal."
 
 (defun eglotx-presets--angular-intent-p (context)
   "Return non-nil when CONTEXT structurally identifies an Angular project."
-  (catch 'intent
-    (dolist (directory (eglotx-presets--context-directories context))
-      (when (eglotx-presets--regular-file-p
-             context (expand-file-name "angular.json" directory))
-        (throw 'intent t))
-      (when-let* ((manifest
-                   (eglotx-presets--read-json
-                    context (expand-file-name "package.json" directory))))
-        (when (eglotx-presets--manifest-dependency-p
-               manifest (lambda (name) (string= name "@angular/core")))
-          (throw 'intent t))))
-    nil))
-
-(defun eglotx-presets--regular-marker-p (directory name)
-  "Return non-nil when NAME in local DIRECTORY is a regular file."
-  (condition-case nil
-      (file-regular-p (expand-file-name name directory))
-    (file-error nil)))
+  (or (eglotx-presets--find-ancestor-file context "angular.json")
+      (cl-some
+       (lambda (directory)
+         (when-let* ((manifest
+                      (eglotx-presets--read-json
+                       context (expand-file-name "package.json" directory))))
+           (eglotx-presets--manifest-dependency-p manifest "@angular/core")))
+       (eglotx-presets--context-directories context))))
 
 (defun eglotx-presets--directory-marker-intent
     (directory find-eslint find-tailwind find-biome
-               &optional eslint-config-only)
+               &optional eslint-config-only context)
   "Return marker intent found in DIRECTORY.
 
 Only inspect the categories selected by FIND-ESLINT, FIND-TAILWIND, and
 FIND-BIOME.  ESLINT-CONFIG-ONLY excludes `.eslintignore', which signals generic
-ESLint use but cannot configure an embedded document parser.  Use one unsorted,
-keyword-prefiltered local directory read, retain only a bounded number of
-candidates, and stop as soon as every selected category is found.  Remote
-listings are deliberately skipped because TRAMP must fetch the complete
-directory before applying the regexp; remote manifests and executable probes
-remain available as bounded intent signals."
-  (if (file-remote-p directory)
-      (eglotx-presets--intent-create)
-    (let ((case-fold-search nil)
-          eslint tailwind biome entries)
-      (condition-case nil
-          (setq entries
-                (directory-files
-                 directory nil eglotx-presets--marker-candidate-regexp t
-                 eglotx-presets--marker-candidate-limit))
-        (file-error nil))
-      (while (and entries
-                  (or (and find-eslint (not eslint))
-                      (and find-tailwind (not tailwind))
-                      (and find-biome (not biome))))
-        (let* ((name (pop entries))
-               (eslint-marker
-                (and find-eslint
-                     (not eslint)
-                     (eglotx-presets--eslint-marker-p
-                      name eslint-config-only)))
-               (tailwind-marker
-                (and find-tailwind
-                     (not tailwind)
-                     (eglotx-presets--tailwind-v3-marker-p name)))
-               (biome-marker
-                (and find-biome
-                     (not biome)
-                     (eglotx-presets--biome-marker-p name))))
-          (when (and (or eslint-marker tailwind-marker biome-marker)
-                     (eglotx-presets--regular-marker-p directory name))
-            (when eslint-marker (setq eslint t))
-            (when tailwind-marker (setq tailwind t))
-            (when biome-marker (setq biome t)))))
-      (eglotx-presets--intent-create
-       :eslint eslint :tailwind tailwind :biome biome))))
+ESLint use but cannot configure an embedded document parser.  Use CONTEXT
+caches for one unsorted, keyword-prefiltered local directory read, retain only
+a bounded number of candidates, and stop as soon as every selected category is
+found."
+  (let* ((ctx (or context
+                  (eglotx-presets--context-create
+                   :root directory
+                   :directories (list directory)
+                   :remote-p (file-remote-p directory))))
+         (entries
+          (eglotx-presets--directory-candidates
+           ctx directory eglotx-presets--marker-candidate-regexp))
+         eslint tailwind biome)
+    (while (and entries
+                (or (and find-eslint (not eslint))
+                    (and find-tailwind (not tailwind))
+                    (and find-biome (not biome))))
+      (let* ((name (pop entries))
+             (eslint-marker
+              (and find-eslint
+                   (not eslint)
+                   (eglotx-presets--eslint-marker-p
+                    name eslint-config-only)))
+             (tailwind-marker
+              (and find-tailwind
+                   (not tailwind)
+                   (eglotx-presets--tailwind-v3-marker-p name)))
+             (biome-marker
+              (and find-biome
+                   (not biome)
+                   (eglotx-presets--biome-marker-p name))))
+        (when (and (or eslint-marker tailwind-marker biome-marker)
+                   (eglotx-presets--regular-file-p
+                    ctx (expand-file-name name directory)))
+          (when eslint-marker (setq eslint t))
+          (when tailwind-marker (setq tailwind t))
+          (when biome-marker (setq biome t)))))
+    (eglotx-presets--intent-create
+     :eslint eslint :tailwind tailwind :biome biome)))
 
 (defun eglotx-presets--project-intent
     (directories &optional context categories eslint-config-only)
@@ -466,23 +420,24 @@ ESLINT-CONFIG-ONLY excludes an ignore file as ESLint intent."
                          (eglotx-presets--read-json context path)
                        (eglotx-presets--read-manifest path))))
           (when (and find-eslint (not eslint))
-            (let* ((missing (make-symbol "missing"))
-                   (eslint-config
-                    (gethash "eslintConfig" manifest missing)))
+            (let ((eslint-config
+                   (gethash "eslintConfig" manifest eglotx-presets--cache-miss)))
               (setq eslint
-                    (or (not (or (eq eslint-config missing)
+                    (or (not (or (eq eslint-config eglotx-presets--cache-miss)
                                  (null eslint-config)
                                  (eq eslint-config :json-false)))
                         (eglotx-presets--manifest-dependency-p
                          manifest #'eglotx-presets--eslint-dependency-p)))))
           (when (and find-tailwind (not tailwind))
+            ;; Official v4 integrations install `tailwindcss' itself.  Do not
+            ;; treat arbitrary @tailwindcss/* plugins as Tailwind project intent.
             (setq tailwind
                   (eglotx-presets--manifest-dependency-p
-                   manifest #'eglotx-presets--tailwind-dependency-p)))
+                   manifest "tailwindcss")))
           (when (and find-biome (not biome))
             (setq biome
                   (eglotx-presets--manifest-dependency-p
-                   manifest #'eglotx-presets--biome-dependency-p))))))
+                   manifest "@biomejs/biome"))))))
     (dolist (directory directories)
       (unless (and (or (not find-eslint) eslint)
                    (or (not find-tailwind) tailwind)
@@ -493,7 +448,8 @@ ESLINT-CONFIG-ONLY excludes an ignore file as ESLint intent."
                 (and find-eslint (not eslint))
                 (and find-tailwind (not tailwind))
                 (and find-biome (not biome))
-                eslint-config-only)))
+                eslint-config-only
+                context)))
           (setq eslint
                 (or eslint (eglotx-presets--intent-eslint markers))
                 tailwind
@@ -505,11 +461,7 @@ ESLINT-CONFIG-ONLY excludes an ignore file as ESLint intent."
 
 (defun eglotx-presets--node-bin-directories (context)
   "Return nearest-first Node executable directories for CONTEXT."
-  (eglotx-presets--existing-directories
-   context
-   (mapcar (lambda (directory)
-             (expand-file-name "node_modules/.bin/" directory))
-           (eglotx-presets--context-directories context))))
+  (eglotx-presets--bin-directories context '("node_modules/.bin/")))
 
 (defun eglotx-presets--node-resolution
     (context program bin-directories)
@@ -519,50 +471,6 @@ ESLINT-CONFIG-ONLY excludes an ignore file as ESLint intent."
     (cons local
           (eglotx-presets--context-resolve-executable
            context program local))))
-
-(defun eglotx-presets--select-node-primary
-    (context candidates bin-directories)
-  "Select one executable from ordered Node CANDIDATES in CONTEXT.
-
-Each candidate is (NAME PROGRAM . ARGUMENTS).  A project-local executable wins
-over every PATH executable; the nearest bin directory and declaration order
-break local ties deterministically."
-  (let (resolutions)
-    (dolist (candidate candidates)
-      (let* ((program (nth 1 candidate))
-             (resolution
-              (eglotx-presets--node-resolution
-               context program bin-directories))
-             (local (car resolution))
-             (path (cdr resolution)))
-        (when path
-          (push (list :candidate candidate :path path
-                      :local-index
-                      (and local
-                           (cl-position-if
-                            (lambda (directory)
-                              (string-prefix-p
-                               (file-name-as-directory directory) local))
-                            bin-directories)))
-                resolutions))))
-    (setq resolutions (nreverse resolutions))
-    (or (let ((best nil))
-          (dolist (resolution resolutions best)
-            (when (and (numberp (plist-get resolution :local-index))
-                       (or (null best)
-                           (< (plist-get resolution :local-index)
-                              (plist-get best :local-index))))
-              (setq best resolution))))
-        (car resolutions))))
-
-(defun eglotx-presets--node-primary-backend (resolution priority)
-  "Build a required Node backend from RESOLUTION with PRIORITY."
-  (let ((candidate (plist-get resolution :candidate)))
-    (list :name (car candidate)
-          :command (cons (plist-get resolution :path)
-                         (copy-sequence (cddr candidate)))
-          :priority priority
-          :required t)))
 
 (defun eglotx-presets--biome-addon-backend (path &optional languages)
   "Return a restricted optional Biome backend using PATH.
@@ -592,25 +500,32 @@ Use discovery CONTEXT so metadata reads share the contact's fixed budget."
                 context (expand-file-name "package.json" directory))))
     (equal (gethash "name" manifest) package-name)))
 
+(defun eglotx-presets--walk-node-ancestors (origin probe)
+  "Walk at most 8 ancestors from ORIGIN until PROBE returns non-nil."
+  (let ((directory origin)
+        (remaining 8)
+        found)
+    (while (and directory (> remaining 0) (not found))
+      (setq found (funcall probe directory))
+      (unless found
+        (let ((parent
+               (file-name-directory (directory-file-name directory))))
+          (setq directory (unless (equal parent directory) parent)
+                remaining (1- remaining)))))
+    found))
+
 (defun eglotx-presets--node-package-from-executable
     (context executable package-name)
   "Return PACKAGE-NAME's directory when it owns EXECUTABLE.
 Resolve only a bounded chain of local ancestors and validate package metadata."
   (when executable
     (condition-case nil
-        (let ((directory
-               (file-name-directory (file-truename executable)))
-              (remaining 8)
-              found)
-          (while (and directory (> remaining 0) (not found))
-            (when (eglotx-presets--node-package-directory-p
-                   context directory package-name)
-              (setq found (file-name-as-directory directory)))
-            (let ((parent
-                   (file-name-directory (directory-file-name directory))))
-              (setq directory (unless (equal parent directory) parent)
-                    remaining (1- remaining))))
-          found)
+        (eglotx-presets--walk-node-ancestors
+         (file-name-directory (file-truename executable))
+         (lambda (directory)
+           (when (eglotx-presets--node-package-directory-p
+                  context directory package-name)
+             (file-name-as-directory directory))))
       (file-error nil))))
 
 (defun eglotx-presets--node-source-executable
@@ -656,31 +571,19 @@ spelling as a hoisted-package fallback."
           (condition-case nil
               (file-name-as-directory (file-truename spelling))
             (file-error nil)))
-         (origins (delete-dups (delq nil (list truename spelling)))))
-    (catch 'found
-      (dolist (origin origins)
-        (let ((directory origin)
-              (remaining 8))
-          (while (and directory (> remaining 0))
-            (let ((candidate
-                   (file-name-as-directory
-                    (expand-file-name
-                     (concat "node_modules/" relative-package) directory))))
-              (when (eglotx-presets--node-package-directory-p
-                     context candidate package-name)
-                (throw 'found candidate)))
-            (let ((parent
-                   (file-name-directory (directory-file-name directory))))
-              (setq directory (unless (equal parent directory) parent)
-                    remaining (1- remaining))))))
-      nil)))
-
-(defun eglotx-presets--vue-package-directory
-    (context local-executable executable)
-  "Return the validated Vue package for selected EXECUTABLE in CONTEXT."
-  (eglotx-presets--node-package-directory
-   context local-executable executable
-   "@vue/language-server" "@vue/language-server"))
+         (suffix (concat "node_modules/" relative-package)))
+    (cl-some
+     (lambda (origin)
+       (eglotx-presets--walk-node-ancestors
+        origin
+        (lambda (directory)
+          (let ((candidate
+                 (file-name-as-directory
+                  (expand-file-name suffix directory))))
+            (and (eglotx-presets--node-package-directory-p
+                  context candidate package-name)
+                 candidate)))))
+     (delete-dups (delq nil (list truename spelling))))))
 
 (defun eglotx-presets--node-package-version (context package-directory)
   "Return the version of PACKAGE-DIRECTORY using discovery CONTEXT."
@@ -701,18 +604,10 @@ spelling as a hoisted-package fallback."
            "\\(?:-\\([0-9A-Za-z.-]+\\)\\)?"
            "\\(?:[+][0-9A-Za-z.-]+\\)?\\'")
           version))
-    (cons (vector (string-to-number (match-string 1 version))
-                  (string-to-number (match-string 2 version))
-                  (string-to-number (match-string 3 version)))
+    (cons (list (string-to-number (match-string 1 version))
+                (string-to-number (match-string 2 version))
+                (string-to-number (match-string 3 version)))
           (match-string 4 version))))
-
-(defun eglotx-presets--numeric-version-compare (left right)
-  "Compare three-component numeric version vectors LEFT and RIGHT."
-  (cl-loop for left-part across left
-           for right-part across right
-           when (/= left-part right-part)
-           return (if (< left-part right-part) -1 1)
-           finally return 0))
 
 (defun eglotx-presets--version-at-least-p (version minimum)
   "Return non-nil when semver VERSION is at least stable MINIMUM.
@@ -721,12 +616,11 @@ Build metadata is ignored.  A prerelease with the same numeric core remains
   below the stable minimum; a prerelease with a newer core remains above it."
   (when-let* ((candidate (eglotx-presets--parse-semver version))
               (minimum-version (eglotx-presets--parse-semver minimum))
-              ((null (cdr minimum-version))))
-    (let ((comparison
-           (eglotx-presets--numeric-version-compare
-            (car candidate) (car minimum-version))))
-      (or (> comparison 0)
-          (and (zerop comparison) (null (cdr candidate)))))))
+              ((null (cdr minimum-version)))
+              (cand-core (car candidate))
+              (min-core (car minimum-version)))
+    (or (version-list-< min-core cand-core)
+        (and (equal cand-core min-core) (null (cdr candidate))))))
 
 (defun eglotx-presets--typescript-sdk-directory (context)
   "Return CONTEXT's nearest validated project TypeScript lib directory."
@@ -743,10 +637,6 @@ Build metadata is ignored.  A prerelease with the same numeric core remains
                         (expand-file-name "tsserverlibrary.js" candidate))))
           (throw 'found (eglotx-presets--process-path candidate)))))
     nil))
-
-(defun eglotx-presets--vue-vls-accepts-tsdk-p (version)
-  "Return non-nil when Vue Language Server VERSION accepts `--tsdk'."
-  (eglotx-presets--version-at-least-p version "3.0.9"))
 
 (defun eglotx-presets--vue-request-tuple (params)
   "Return the validated Volar request tuple contained in PARAMS, or nil."
@@ -808,13 +698,16 @@ Build metadata is ignored.  A prerelease with the same numeric core remains
   "Return CONTEXT's nearest structurally matched Biome configuration."
   (catch 'found
     (dolist (directory (eglotx-presets--context-directories context))
-      (dolist (name
-               (eglotx-presets--directory-candidates
-                context directory "\\(?:\\`\\|[._-]\\)biome"))
-        (let ((path (expand-file-name name directory)))
-          (when (and (eglotx-presets--biome-marker-p name)
-                     (eglotx-presets--regular-file-p context path))
-            (throw 'found path)))))
+      (when-let* ((matches
+                   (cl-remove-if-not
+                    (lambda (name)
+                      (and (eglotx-presets--biome-marker-p name)
+                           (eglotx-presets--regular-file-p
+                            context (expand-file-name name directory))))
+                    (eglotx-presets--directory-candidates
+                     context directory "\\(?:\\`\\|[._-]\\)biome"))))
+        (throw 'found
+               (expand-file-name (car (sort matches #'string<)) directory))))
     nil))
 
 (defun eglotx-presets--biome-embedded-full-support-p (context)
@@ -841,109 +734,151 @@ Build metadata is ignored.  A prerelease with the same numeric core remains
                        eglotx-presets--biome-embedded-partial-only)))
     backend))
 
-(defun eglotx-presets--embedded-web-addon-backends
-    (context bin-directories language-id)
-  "Return intent-gated embedded Web add-ons for LANGUAGE-ID in CONTEXT.
+(cl-defun eglotx-presets--web-addon-backends
+    (context bin-directories categories
+             &key languages eslint-config-only
+             biome-embedded-p biome-only-p biome-languages)
+  "Return intent-gated Web add-on backends from CATEGORIES in CONTEXT.
 
-Use BIN-DIRECTORIES for project-local Node resolution.  The returned order is
-Biome, ESLint, Tailwind CSS, then GraphQL.  Every backend is restricted to
-LANGUAGE-ID, and Biome is admitted only when its installed version supports
-embedded documents."
+BIN-DIRECTORIES provides project-local Node executables.  CATEGORIES is any
+subset of `(biome eslint tailwind graphql)', returned in that order.  LANGUAGES
+restricts returned add-ons when non-nil.  ESLINT-CONFIG-ONLY excludes
+`.eslintignore' from ESLint intent.  BIOME-EMBEDDED-P enforces Biome >= 2.3.0
+and selects full or partial embedded Biome support; BIOME-ONLY-P restricts Biome
+with `eglotx-presets--biome-addon-only' and optional BIOME-LANGUAGES."
   (let* ((root (eglotx-presets--context-root context))
          (directories (eglotx-presets--context-directories context))
-         (languages (list language-id))
+         (biome-resolution
+          (when (and (memq 'biome categories)
+                     (not (eglotx-presets--add-on-disabled-p 'biome)))
+            (eglotx-presets--node-resolution context "biome" bin-directories)))
+         (biome-local (car biome-resolution))
+         (biome-executable (cdr biome-resolution))
+         (biome-supported
+          (or (not biome-embedded-p)
+              (when biome-executable
+                (let* ((source
+                        (eglotx-presets--node-source-executable
+                         context "biome" biome-local biome-executable))
+                       (pkg
+                        (eglotx-presets--node-package-directory
+                         context biome-local source
+                         "@biomejs/biome" "@biomejs/biome"))
+                       (version
+                        (and pkg
+                             (eglotx-presets--node-package-version
+                              context pkg))))
+                  (eglotx-presets--version-at-least-p version "2.3.0")))))
          (eslint-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'eslint)
+          (when (and (memq 'eslint categories)
+                     (not (eglotx-presets--add-on-disabled-p 'eslint)))
             (eglotx-presets--node-resolution
              context "vscode-eslint-language-server" bin-directories)))
+         (eslint-local (car eslint-resolution))
          (eslint-executable (cdr eslint-resolution))
          (tailwind-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'tailwindcss)
+          (when (and (memq 'tailwind categories)
+                     (not (eglotx-presets--add-on-disabled-p 'tailwindcss)))
             (eglotx-presets--node-resolution
              context "tailwindcss-language-server" bin-directories)))
          (tailwind-local (car tailwind-resolution))
          (tailwind-executable (cdr tailwind-resolution))
-         (biome-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'biome)
-            (eglotx-presets--node-resolution context "biome" bin-directories)))
-         (biome-local (car biome-resolution))
-         (biome-executable (cdr biome-resolution))
-         (biome-source-executable
-          (eglotx-presets--node-source-executable
-           context "biome" biome-local biome-executable))
-         (biome-package
-          (and biome-executable
-               (eglotx-presets--node-package-directory
-                context biome-local biome-source-executable
-                "@biomejs/biome" "@biomejs/biome")))
-         (biome-version
-          (and biome-package
-               (eglotx-presets--node-package-version context biome-package)))
-         (graphql-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'graphql)
-            (eglotx-presets--node-resolution
-             context "graphql-lsp" bin-directories)))
-         (graphql-executable (cdr graphql-resolution))
+         (graphql-executable
+          (when (and (memq 'graphql categories)
+                     (not (eglotx-presets--add-on-disabled-p 'graphql)))
+            (cdr (eglotx-presets--node-resolution
+                  context "graphql-lsp" bin-directories))))
          (intent-categories
           (delq nil
-                (list (and eslint-executable 'eslint)
+                (list (and eslint-executable
+                           (or eslint-config-only (not eslint-local))
+                           'eslint)
                       (and tailwind-executable (not tailwind-local) 'tailwind)
-                      (and biome-executable (not biome-local) 'biome))))
+                      (and biome-executable
+                           biome-supported
+                           (not biome-local)
+                           'biome))))
          (intent
           (if intent-categories
               (eglotx-presets--project-intent
-               directories context intent-categories t)
+               directories context intent-categories eslint-config-only)
             (eglotx-presets--intent-create)))
+         (biome
+          (and biome-executable
+               biome-supported
+               (or biome-local (eglotx-presets--intent-biome intent))
+               biome-executable))
          (eslint
           (and eslint-executable
-               (eglotx-presets--intent-eslint intent)
+               (or (eglotx-presets--intent-eslint intent)
+                   (and (not eslint-config-only) eslint-local))
                eslint-executable))
          (tailwind
           (and tailwind-executable
                (or tailwind-local (eglotx-presets--intent-tailwind intent))
                tailwind-executable))
-         (biome
-          (and biome-executable
-               (eglotx-presets--version-at-least-p biome-version "2.3.0")
-               (or biome-local (eglotx-presets--intent-biome intent))
-               biome-executable))
          (graphql-config
           (and graphql-executable
                (eglotx-presets--graphql-config-directory context)))
          backends)
     (when biome
-      (push (eglotx-presets--embedded-biome-backend
-             context biome language-id)
+      (push (cond
+             (biome-embedded-p
+              (eglotx-presets--embedded-biome-backend
+               context biome (car languages)))
+             (biome-only-p
+              (eglotx-presets--biome-addon-backend biome biome-languages))
+             (t
+              (list :name "biome"
+                    :command (list biome "lsp-proxy")
+                    ;; Prefer the project's declared formatter over tsserver.
+                    ;; Priority also makes Biome the documented fallback for
+                    ;; unknown extension methods while it is active.
+                    :priority 120
+                    :required nil
+                    :settings (eglotx-presets--biome-settings))))
             backends))
     (when eslint
-      (push (list :name "eslint"
-                  :command (list eslint "--stdio")
-                  :priority 80
-                  :required nil
-                  :languages languages
-                  :settings (eglotx-presets--eslint-settings root)
-                  :only eglotx-presets--eslint-addon-only)
+      (push (append
+             (list :name "eslint"
+                   :command (list eslint "--stdio")
+                   :priority 80
+                   :required nil
+                   :settings (eglotx-presets--eslint-settings root))
+             (when languages
+               (list :languages languages
+                     :only eglotx-presets--eslint-addon-only)))
             backends))
     (when tailwind
-      (let ((backend (eglotx-presets--tailwind-backend tailwind)))
-        (setq backend
-              (plist-put backend :languages languages)
-              backend
-              (plist-put backend :only
-                         eglotx-presets--tailwind-embedded-only))
-        (push backend backends)))
+      (push (append
+             (eglotx-presets--tailwind-backend tailwind)
+             (when languages
+               (list :languages languages
+                     :only eglotx-presets--tailwind-embedded-only)))
+            backends))
     (when graphql-config
-      (push (list :name "graphql"
-                  :command
-                  (list graphql-executable "server" "-m" "stream"
-                        "--configDir"
-                        (eglotx-presets--process-path graphql-config))
-                  :priority 50
-                  :required nil
-                  :languages languages
-                  :only eglotx-presets--graphql-only)
+      (push (append
+             (list :name "graphql"
+                   :command
+                   (list graphql-executable "server" "-m" "stream"
+                         "--configDir"
+                         (eglotx-presets--process-path graphql-config))
+                   :priority 50
+                   :required nil
+                   :only eglotx-presets--graphql-only)
+             (when languages
+               (list :languages languages)))
             backends))
     (nreverse backends)))
+
+(defun eglotx-presets--embedded-web-addon-backends
+    (context bin-directories language-id)
+  "Return intent-gated embedded Web add-ons for LANGUAGE-ID in CONTEXT."
+  (eglotx-presets--web-addon-backends
+   context bin-directories '(biome eslint tailwind graphql)
+   :languages (list language-id)
+   :eslint-config-only t
+   :biome-embedded-p t))
 
 ;;;###autoload
 (defun eglotx-presets-astro-contact (&optional interactive project)
@@ -1053,8 +988,9 @@ bundled contact functions."
          (typescript-executable (cdr typescript-resolution))
          (vue-package
           (and vue-executable
-               (eglotx-presets--vue-package-directory
-                context vue-local vue-source-executable)))
+               (eglotx-presets--node-package-directory
+                context vue-local vue-source-executable
+                "@vue/language-server" "@vue/language-server")))
          (vue-version
           (and vue-package
                (eglotx-presets--node-package-version context vue-package)))
@@ -1085,8 +1021,8 @@ bundled contact functions."
                     (append
                      (list vue-executable "--stdio")
                      (when (and tsdk
-                                (eglotx-presets--vue-vls-accepts-tsdk-p
-                                 vue-version))
+                                (eglotx-presets--version-at-least-p
+                                 vue-version "3.0.9"))
                        (list (concat "--tsdk=" tsdk))))
                     :priority 110
                     :required t
@@ -1157,9 +1093,7 @@ bundled contact functions."
 
 (defun eglotx-presets--javascript-typescript-backends (context)
   "Return resolved JavaScript and TypeScript backend specs for CONTEXT."
-  (let* ((root (eglotx-presets--context-root context))
-         (directories (eglotx-presets--context-directories context))
-         (bin-directories (eglotx-presets--node-bin-directories context))
+  (let* ((bin-directories (eglotx-presets--node-bin-directories context))
          (typescript-resolution
           (eglotx-presets--node-resolution
            context "typescript-language-server" bin-directories))
@@ -1179,136 +1113,45 @@ bundled contact functions."
                          (equal (file-name-base (car contact))
                                 "typescript-language-server")
                          (file-executable-p (car contact)))
-                contact))))
-         (eslint-enabled
-          (not (eglotx-presets--add-on-disabled-p 'eslint)))
-         (tailwind-enabled
-          (not (eglotx-presets--add-on-disabled-p 'tailwindcss)))
-         (biome-enabled
-          (not (eglotx-presets--add-on-disabled-p 'biome)))
-         (graphql-enabled
-          (not (eglotx-presets--add-on-disabled-p 'graphql)))
-         (eslint-resolution
-          (and typescript eslint-enabled
-               (eglotx-presets--node-resolution
-                context "vscode-eslint-language-server" bin-directories)))
-         (tailwind-resolution
-          (and typescript tailwind-enabled
-               (eglotx-presets--node-resolution
-                context "tailwindcss-language-server" bin-directories)))
-         (biome-resolution
-          (and typescript biome-enabled
-               (eglotx-presets--node-resolution
-                context "biome" bin-directories)))
-         (graphql-resolution
-          (and typescript graphql-enabled
-               (eglotx-presets--node-resolution
-                context "graphql-lsp" bin-directories)))
-         (eslint-local (car eslint-resolution))
-         (eslint-executable (cdr eslint-resolution))
-         (tailwind-local (car tailwind-resolution))
-         (tailwind-executable (cdr tailwind-resolution))
-         (biome-local (car biome-resolution))
-         (biome-executable (cdr biome-resolution))
-         (graphql-executable (cdr graphql-resolution))
-         (intent-categories
-          (delq nil
-                (list (and eslint-executable (not eslint-local) 'eslint)
-                      (and tailwind-executable (not tailwind-local)
-                           'tailwind)
-                      (and biome-executable (not biome-local) 'biome))))
-         (intent
-          (if intent-categories
-              (eglotx-presets--project-intent
-               directories context intent-categories)
-            (eglotx-presets--intent-create)))
-         (eslint
-          (and eslint-executable
-               (or (eglotx-presets--intent-eslint intent) eslint-local)
-               eslint-executable))
-         (tailwind
-          (and tailwind-executable
-               (or (eglotx-presets--intent-tailwind intent)
-                   tailwind-local)
-               tailwind-executable))
-         (biome
-          (and biome-executable
-               (or (eglotx-presets--intent-biome intent) biome-local)
-               biome-executable))
-         (graphql
-          (and graphql-executable
-               (eglotx-presets--graphql-config-directory context)))
-         (ngserver-resolution
-          (when (and typescript
-                     (not (eglotx-presets--add-on-disabled-p 'angular)))
-            (eglotx-presets--node-resolution
-             context "ngserver" bin-directories)))
-         (ngserver-local (car ngserver-resolution))
-         (ngserver (cdr ngserver-resolution))
-         (angular
-          (and ngserver
-               (or ngserver-local
-                   (eglotx-presets--angular-intent-p context))))
-         backends)
+                contact)))))
     (when typescript
-      (push (list :name "typescript"
-                  :command typescript
-                  :priority 100
-                  :required t)
-            backends)
-      (when-let* ((tsdk (eglotx-presets--typescript-sdk-directory context)))
-        (setf (plist-get (car backends) :initialization-options)
-              (list :tsserver (list :path tsdk))))
-      (when biome
-        (push (list :name "biome"
-                    :command (list biome "lsp-proxy")
-                    ;; Prefer the project's declared formatter over tsserver.
-                    ;; Priority also makes Biome the documented fallback for
-                    ;; unknown extension methods while it is active.
-                    :priority 120
-                    :required nil
-                    :settings (eglotx-presets--biome-settings))
-              backends))
-      (when eslint
-        (push (list :name "eslint"
-                    :command (list eslint "--stdio")
-                    :priority 80
-                    :required nil
-                    :settings (eglotx-presets--eslint-settings root))
-              backends))
-      (when tailwind
-        (push (list :name "tailwindcss"
-                    :command (list tailwind "--stdio")
-                    :priority 60
-                    :required nil
-                    :settings (eglotx-presets--tailwind-settings))
-              backends))
-      (when graphql
-        (push (list :name "graphql"
-                    :command
-                    (list graphql-executable "server" "-m" "stream"
-                          "--configDir"
-                          (eglotx-presets--process-path graphql))
-                    :priority 50
-                    :required nil
-                    :only eglotx-presets--graphql-only)
-              backends))
-      (when angular
-        (let ((probe-directory
-               (eglotx-presets--angular-probe-directory
-                ngserver-local context)))
-          (push (list
-                 :name "angular"
-                 :command
-                 (list ngserver "--stdio"
-                       "--tsProbeLocations" probe-directory
-                       "--ngProbeLocations" probe-directory)
-                 :priority 120
-                 :required nil
-                 :languages '("typescript")
-                 :only eglotx-presets--angular-only)
-                backends)))
-      (nreverse backends))))
+      (let* ((tsdk (eglotx-presets--typescript-sdk-directory context))
+             (ngserver-resolution
+              (unless (eglotx-presets--add-on-disabled-p 'angular)
+                (eglotx-presets--node-resolution
+                 context "ngserver" bin-directories)))
+             (ngserver-local (car ngserver-resolution))
+             (ngserver (cdr ngserver-resolution))
+             (angular
+              (and ngserver
+                   (or ngserver-local
+                       (eglotx-presets--angular-intent-p context)))))
+        (append
+         (list (append
+                (list :name "typescript"
+                      :command typescript
+                      :priority 100
+                      :required t)
+                (when tsdk
+                  (list :initialization-options
+                        (list :tsserver (list :path tsdk))))))
+         (eglotx-presets--web-addon-backends
+          context bin-directories '(biome eslint tailwind graphql))
+         (when angular
+           (let ((probe-directory
+                  (eglotx-presets--angular-probe-directory
+                   ngserver-local context)))
+             (list
+              (list
+               :name "angular"
+               :command
+               (list ngserver "--stdio"
+                     "--tsProbeLocations" probe-directory
+                     "--ngProbeLocations" probe-directory)
+               :priority 120
+               :required nil
+               :languages '("typescript")
+               :only eglotx-presets--angular-only)))))))))
 
 ;;;###autoload
 (defun eglotx-presets-javascript-typescript-contact
@@ -1329,46 +1172,38 @@ the common preset-contact semantics documented by `eglotx-presets-mode'."
      backends interactive "typescript-language-server is not executable"
      (eglotx-presets--context-project context))))
 
+(defun eglotx-presets--node-primary-contact
+    (interactive project candidates missing-message add-on-categories
+                 &rest addon-args)
+  "Materialize a Node primary from CANDIDATES plus ADD-ON-CATEGORIES.
+INTERACTIVE, PROJECT, and MISSING-MESSAGE follow preset-contact conventions.
+ADDON-ARGS are forwarded to `eglotx-presets--web-addon-backends'."
+  (let* ((context (eglotx-presets--make-context project))
+         (bin-directories (eglotx-presets--node-bin-directories context))
+         (primary
+          (eglotx-presets--select-primary context candidates bin-directories))
+         (backends
+          (when primary
+            (cons (eglotx-presets--primary-backend primary)
+                  (apply #'eglotx-presets--web-addon-backends
+                         context bin-directories add-on-categories
+                         addon-args)))))
+    (eglotx-presets--materialize-contact
+     backends interactive missing-message
+     (eglotx-presets--context-project context))))
+
 ;;;###autoload
 (defun eglotx-presets-html-contact (&optional interactive project)
   "Return HTML Language Server plus intent-gated Tailwind CSS.
 
 INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 `eglotx-presets-mode'."
-  (let* ((context (eglotx-presets--make-context project))
-         (directories (eglotx-presets--context-directories context))
-         (bin-directories (eglotx-presets--node-bin-directories context))
-         (primary
-          (eglotx-presets--select-node-primary
-           context
-           '(("html" "vscode-html-language-server" "--stdio")
-             ("html" "html-languageserver" "--stdio"))
-           bin-directories))
-         (tailwind-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'tailwindcss)
-            (eglotx-presets--node-resolution
-             context "tailwindcss-language-server" bin-directories)))
-         (tailwind-local (car tailwind-resolution))
-         (tailwind-executable (cdr tailwind-resolution))
-         (intent
-          (if (and primary tailwind-executable (not tailwind-local))
-              (eglotx-presets--project-intent
-               directories context '(tailwind))
-            (eglotx-presets--intent-create)))
-         (tailwind
-          (and primary
-               (or tailwind-local
-                   (eglotx-presets--intent-tailwind intent))
-               tailwind-executable))
-         backends)
-    (when primary
-      (push (eglotx-presets--node-primary-backend primary 100) backends))
-    (when tailwind
-      (push (eglotx-presets--tailwind-backend tailwind) backends))
-    (eglotx-presets--materialize-contact
-     (nreverse backends) interactive
-     "No supported HTML language server is executable"
-     (eglotx-presets--context-project context))))
+  (eglotx-presets--node-primary-contact
+   interactive project
+   '((:name "html" :program "vscode-html-language-server" :arguments ("--stdio"))
+     (:name "html" :program "html-languageserver" :arguments ("--stdio")))
+   "No supported HTML language server is executable"
+   '(tailwind)))
 
 ;;;###autoload
 (defun eglotx-presets-css-contact (&optional interactive project)
@@ -1376,58 +1211,14 @@ INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 
 INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 `eglotx-presets-mode'."
-  (let* ((context (eglotx-presets--make-context project))
-         (directories (eglotx-presets--context-directories context))
-         (bin-directories (eglotx-presets--node-bin-directories context))
-         (primary
-          (eglotx-presets--select-node-primary
-           context
-           '(("css" "vscode-css-language-server" "--stdio")
-             ("css" "css-languageserver" "--stdio"))
-           bin-directories))
-         (biome-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'biome)
-            (eglotx-presets--node-resolution
-             context "biome" bin-directories)))
-         (biome-local (car biome-resolution))
-         (biome-executable (cdr biome-resolution))
-         (tailwind-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'tailwindcss)
-            (eglotx-presets--node-resolution
-             context "tailwindcss-language-server" bin-directories)))
-         (tailwind-local (car tailwind-resolution))
-         (tailwind-executable (cdr tailwind-resolution))
-         (intent-categories
-          (and primary
-               (delq nil
-                     (list (and biome-executable (not biome-local) 'biome)
-                           (and tailwind-executable (not tailwind-local)
-                                'tailwind)))))
-         (intent
-          (if intent-categories
-              (eglotx-presets--project-intent
-               directories context intent-categories)
-            (eglotx-presets--intent-create)))
-         (biome
-          (and primary biome-executable
-               (or biome-local (eglotx-presets--intent-biome intent))
-               biome-executable))
-         (tailwind
-          (and primary tailwind-executable
-               (or tailwind-local
-                   (eglotx-presets--intent-tailwind intent))
-               tailwind-executable))
-         backends)
-    (when primary
-      (push (eglotx-presets--node-primary-backend primary 100) backends))
-    (when biome
-      (push (eglotx-presets--biome-addon-backend biome '("css")) backends))
-    (when tailwind
-      (push (eglotx-presets--tailwind-backend tailwind) backends))
-    (eglotx-presets--materialize-contact
-     (nreverse backends) interactive
-     "No supported CSS language server is executable"
-     (eglotx-presets--context-project context))))
+  (eglotx-presets--node-primary-contact
+   interactive project
+   '((:name "css" :program "vscode-css-language-server" :arguments ("--stdio"))
+     (:name "css" :program "css-languageserver" :arguments ("--stdio")))
+   "No supported CSS language server is executable"
+   '(biome tailwind)
+   :biome-only-p t
+   :biome-languages '("css")))
 
 ;;;###autoload
 (defun eglotx-presets-json-contact (&optional interactive project)
@@ -1435,39 +1226,14 @@ INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 
 INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 `eglotx-presets-mode'."
-  (let* ((context (eglotx-presets--make-context project))
-         (directories (eglotx-presets--context-directories context))
-         (bin-directories (eglotx-presets--node-bin-directories context))
-         (primary
-          (eglotx-presets--select-node-primary
-           context
-           '(("json" "vscode-json-language-server" "--stdio")
-             ("json" "vscode-json-languageserver" "--stdio")
-             ("json" "json-languageserver" "--stdio"))
-           bin-directories))
-         (biome-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'biome)
-            (eglotx-presets--node-resolution
-             context "biome" bin-directories)))
-         (biome-local (car biome-resolution))
-         (biome-executable (cdr biome-resolution))
-         (intent
-          (if (and primary biome-executable (not biome-local))
-              (eglotx-presets--project-intent directories context '(biome))
-            (eglotx-presets--intent-create)))
-         (biome
-          (and primary biome-executable
-               (or biome-local (eglotx-presets--intent-biome intent))
-               biome-executable))
-         backends)
-    (when primary
-      (push (eglotx-presets--node-primary-backend primary 100) backends))
-    (when biome
-      (push (eglotx-presets--biome-addon-backend biome) backends))
-    (eglotx-presets--materialize-contact
-     (nreverse backends) interactive
-     "No supported JSON language server is executable"
-     (eglotx-presets--context-project context))))
+  (eglotx-presets--node-primary-contact
+   interactive project
+   '((:name "json" :program "vscode-json-language-server" :arguments ("--stdio"))
+     (:name "json" :program "vscode-json-languageserver" :arguments ("--stdio"))
+     (:name "json" :program "json-languageserver" :arguments ("--stdio")))
+   "No supported JSON language server is executable"
+   '(biome)
+   :biome-only-p t))
 
 ;;;###autoload
 (defun eglotx-presets-graphql-contact (&optional interactive project)
@@ -1476,44 +1242,26 @@ INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 `eglotx-presets-mode'."
   (let* ((context (eglotx-presets--make-context project))
-         (directories (eglotx-presets--context-directories context))
          (bin-directories (eglotx-presets--node-bin-directories context))
-         (graphql-resolution
-          (eglotx-presets--node-resolution
-           context "graphql-lsp" bin-directories))
-         (graphql-executable (cdr graphql-resolution))
+         (graphql-executable
+          (cdr (eglotx-presets--node-resolution
+                context "graphql-lsp" bin-directories)))
          (config-directory
           (and graphql-executable
                (eglotx-presets--graphql-config-directory context)))
-         (graphql (and config-directory graphql-executable))
-         (biome-resolution
-          (unless (eglotx-presets--add-on-disabled-p 'biome)
-            (eglotx-presets--node-resolution
-             context "biome" bin-directories)))
-         (biome-local (car biome-resolution))
-         (biome-executable (cdr biome-resolution))
-         (intent
-          (if (and graphql biome-executable (not biome-local))
-              (eglotx-presets--project-intent directories context '(biome))
-            (eglotx-presets--intent-create)))
-         (biome
-          (and graphql biome-executable
-               (or biome-local (eglotx-presets--intent-biome intent))
-               biome-executable))
-         backends)
-    (when graphql
-      (push (list :name "graphql"
-                  :command
-                  (list graphql "server" "-m" "stream"
-                        "--configDir"
-                        (eglotx-presets--process-path config-directory))
-                  :priority 100
-                  :required t)
-            backends))
-    (when biome
-      (push (eglotx-presets--biome-addon-backend biome) backends))
+         (backends
+          (when config-directory
+            (cons (list :name "graphql"
+                        :command
+                        (list graphql-executable "server" "-m" "stream"
+                              "--configDir"
+                              (eglotx-presets--process-path config-directory))
+                        :priority 100
+                        :required t)
+                  (eglotx-presets--web-addon-backends
+                   context bin-directories '(biome) :biome-only-p t)))))
     (eglotx-presets--materialize-contact
-     (nreverse backends) interactive
+     backends interactive
      "graphql-lsp or GraphQL project configuration is unavailable"
      (eglotx-presets--context-project context))))
 

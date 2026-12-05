@@ -28,92 +28,39 @@
     . eglotx-presets-ruby-contact)
   "Entry installed only for Ruby source buffers.")
 
+(defconst eglotx-presets-ruby--primary-candidates
+  '((:id ruby-lsp :name "ruby-lsp" :program "ruby-lsp" :arguments nil)
+    (:id solargraph :name "solargraph"
+     :program "solargraph" :arguments ("stdio")))
+  "Ordered Ruby primary language-server alternatives.")
+
 (defconst eglotx-presets-ruby--sorbet-only
-  '(:textDocument/didOpen
-    :textDocument/didChange
-    :textDocument/didClose
-    :textDocument/didSave
-    :workspace/didChangeConfiguration
-    :workspace/didChangeWatchedFiles
-    :workspace/configuration
-    :textDocument/completion
-    :completionItem/resolve
-    :textDocument/hover
-    :textDocument/signatureHelp
-    :textDocument/declaration
-    :textDocument/definition
-    :textDocument/typeDefinition
-    :textDocument/implementation
-    :textDocument/references
-    :textDocument/documentHighlight
-    :textDocument/documentSymbol
-    :textDocument/rename
-    :textDocument/prepareRename
-    :textDocument/codeAction
-    :codeAction/resolve
-    :textDocument/diagnostic
-    :workspace/diagnostic
-    :workspace/symbol
-    :workspace/executeCommand)
+  (append
+   eglotx-presets--sync-methods
+   '(:textDocument/completion
+     :completionItem/resolve
+     :textDocument/hover
+     :textDocument/signatureHelp
+     :textDocument/declaration
+     :textDocument/definition
+     :textDocument/typeDefinition
+     :textDocument/implementation
+     :textDocument/references
+     :textDocument/documentHighlight
+     :textDocument/documentSymbol
+     :textDocument/rename
+     :textDocument/prepareRename
+     :textDocument/codeAction
+     :codeAction/resolve
+     :textDocument/diagnostic
+     :workspace/diagnostic
+     :workspace/symbol
+     :workspace/executeCommand))
   "Type-oriented methods Sorbet may own in the Ruby recipe.")
-
-(defun eglotx-presets-ruby--bin-directories (context)
-  "Return fixed Ruby binstub directories for CONTEXT."
-  (eglotx-presets--existing-directories
-   context
-   (mapcar (lambda (directory) (expand-file-name "bin/" directory))
-           (eglotx-presets--context-directories context))))
-
-(defun eglotx-presets-ruby--resolve
-    (context program bin-directories)
-  "Resolve PROGRAM from Ruby BIN-DIRECTORIES and CONTEXT's PATH."
-  (let ((local (eglotx-presets--context-local-executable
-                context program bin-directories)))
-    (cons local
-          (eglotx-presets--context-resolve-executable
-           context program local))))
-
-(defun eglotx-presets-ruby--primary-resolution
-    (context bin-directories)
-  "Select one Ruby primary in CONTEXT using BIN-DIRECTORIES.
-
-The nearest project binstub wins across both supported alternatives.  Only
-when no local alternative exists does declaration order choose a PATH server."
-  (let ((candidates '((ruby-lsp "ruby-lsp" nil)
-                      (solargraph "solargraph" ("stdio")))))
-    (or
-     (when eglotx-presets-prefer-project-local-servers
-       (catch 'selected
-         (cl-loop
-          for directory in bin-directories
-          do
-          (dolist (candidate candidates)
-            (when-let* ((local
-                         (eglotx-presets--context-local-executable
-                          context (nth 1 candidate) (list directory))))
-              (throw 'selected
-                     (list :id (car candidate)
-                           :path (eglotx-presets--process-path local)
-                           :arguments
-                           (copy-sequence (nth 2 candidate)))))))))
-     (catch 'selected
-       (dolist (candidate candidates)
-         (when-let* ((path
-                      (eglotx-presets--context-resolve-executable
-                       context (nth 1 candidate) nil)))
-           (throw 'selected
-                  (list :id (car candidate)
-                        :path path
-                        :arguments (copy-sequence (nth 2 candidate))))))))))
 
 (defun eglotx-presets-ruby--sorbet-intent-p (context)
   "Return non-nil when CONTEXT has Sorbet's official project config."
-  (catch 'intent
-    (dolist (directory (eglotx-presets--context-directories context))
-      (when (eglotx-presets--regular-file-p
-             context (expand-file-name "sorbet/config" directory))
-        (throw 'intent t)))
-    nil))
+  (eglotx-presets--find-ancestor-file context "sorbet/config"))
 
 ;;;###autoload
 (defun eglotx-presets-ruby-contact (&optional interactive project)
@@ -122,26 +69,21 @@ when no local alternative exists does declaration order choose a PATH server."
 INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 `eglotx-presets-mode'."
   (let* ((context (eglotx-presets--make-context project))
-         (bin-directories (eglotx-presets-ruby--bin-directories context))
+         (bin-directories (eglotx-presets--bin-directories context '("bin/")))
          (primary
-          (eglotx-presets-ruby--primary-resolution
-           context bin-directories))
-         (srb-resolution
-          (and (eq (plist-get primary :id) 'ruby-lsp)
-               (not (eglotx-presets--add-on-disabled-p 'sorbet))
-               (eglotx-presets-ruby--sorbet-intent-p context)
-               (eglotx-presets-ruby--resolve
-                context "srb" bin-directories)))
-         (srb (cdr srb-resolution))
+          (eglotx-presets--select-primary
+           context eglotx-presets-ruby--primary-candidates bin-directories))
+         (srb
+          (when (and (eq (plist-get (car primary) :id) 'ruby-lsp)
+                     (not (eglotx-presets--add-on-disabled-p 'sorbet))
+                     (eglotx-presets-ruby--sorbet-intent-p context))
+            (eglotx-presets--context-resolve-executable
+             context "srb"
+             (eglotx-presets--context-local-executable
+              context "srb" bin-directories))))
          backends)
     (when primary
-      (push (list :name (symbol-name (plist-get primary :id))
-                  :command
-                  (cons (plist-get primary :path)
-                        (plist-get primary :arguments))
-                  :priority 100
-                  :required t)
-            backends))
+      (push (eglotx-presets--primary-backend primary) backends))
     (when srb
       (push (list :name "sorbet"
                   :command (list srb "tc" "--lsp")

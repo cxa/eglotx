@@ -51,105 +51,154 @@
 The project root remains a final probe when it is outside this prefix.")
 
 (defconst eglotx-presets-python--ruff-only
-  '(:textDocument/didOpen
-    :textDocument/didChange
-    :textDocument/didClose
-    :textDocument/didSave
-    :workspace/didChangeConfiguration
-    :workspace/didChangeWatchedFiles
-    :workspace/configuration
-    :textDocument/codeAction
-    :codeAction/resolve
-    :workspace/executeCommand
-    :textDocument/formatting
-    :textDocument/rangeFormatting
-    :textDocument/diagnostic)
+  (append
+   eglotx-presets--sync-methods
+   '(:textDocument/codeAction
+     :codeAction/resolve
+     :workspace/executeCommand
+     :textDocument/formatting
+     :textDocument/rangeFormatting
+     :textDocument/diagnostic))
   "Methods Ruff may own in the bundled Python recipe.")
+
+(defconst eglotx-presets-python--config-file-ids
+  '(("ty.toml" ty)
+    ("pyrefly.toml" pyrefly)
+    ("pyrightconfig.json" basedpyright pyright))
+  "Mapping from server-specific config files to Python primary IDs.")
+
+(defconst eglotx-presets-python--pyproject-section-ids
+  '(("tool.ty" ty)
+    ("tool.pyrefly" pyrefly)
+    ("tool.basedpyright" basedpyright)
+    ("tool.pyright" basedpyright pyright)
+    ("tool.pylsp" pylsp))
+  "Mapping from `pyproject.toml' sections to Python primary IDs.")
 
 (defun eglotx-presets-python--bin-directories (context)
   "Return fixed virtual-environment executable directories for CONTEXT."
-  (let* ((directories (eglotx-presets--context-directories context))
-         (root (eglotx-presets--context-root context))
-         (nearest
-          (cl-loop for directory in directories
-                   repeat eglotx-presets-python--executable-ancestor-limit
-                   collect directory))
-         (roots (if (member root nearest) nearest (append nearest (list root))))
-         (candidates
-          (apply
-           #'append
-           (mapcar
-            (lambda (directory)
-              (mapcar
-               (lambda (relative) (expand-file-name relative directory))
-               '(".venv/bin/" "venv/bin/"
-                 ".venv/Scripts/" "venv/Scripts/")))
-            roots))))
-    (eglotx-presets--existing-directories context candidates)))
+  (eglotx-presets--bin-directories
+   context
+   '(".venv/bin/" "venv/bin/" ".venv/Scripts/" "venv/Scripts/")
+   eglotx-presets-python--executable-ancestor-limit))
 
-(defun eglotx-presets-python--candidate-enabled-p (candidate ids)
-  "Return non-nil when CANDIDATE is allowed by optional IDS."
-  (or (null ids) (memq (plist-get candidate :id) ids)))
-
-(defun eglotx-presets-python--local-primary
-    (context bin-directories &optional ids)
-  "Return the first project-local Python primary in CONTEXT.
-
-Probe BIN-DIRECTORIES nearest-first.  Within one directory, use
-`eglotx-presets-python--primary-candidates' as the stable tie-breaker.  When
-IDS is non-nil, consider only candidates whose IDs it contains."
-  (when eglotx-presets-prefer-project-local-servers
-    (catch 'selected
-      (cl-loop
-       for directory in bin-directories
-       for local-index from 0
-       do
-       (dolist (candidate eglotx-presets-python--primary-candidates)
-         (when (eglotx-presets-python--candidate-enabled-p candidate ids)
-           (let* ((program (plist-get candidate :program))
-                  (local
-                   (eglotx-presets--context-local-executable
-                    context program (list directory))))
-             (when local
-               (throw
-                'selected
-                (list :candidate candidate
-                      :path (eglotx-presets--process-path local)
-                      :local local
-                      :local-index local-index))))))))))
-
-(defun eglotx-presets-python--path-primary (context &optional ids)
-  "Return the first allowed Python primary on CONTEXT's PATH.
-When IDS is non-nil, consider only candidates whose IDs it contains."
-  (catch 'selected
-    (dolist (candidate eglotx-presets-python--primary-candidates)
-      (when (eglotx-presets-python--candidate-enabled-p candidate ids)
-        (let* ((program (plist-get candidate :program))
-               (path (eglotx-presets--context-resolve-executable
-                      context program nil)))
-          (when path
-            (throw 'selected
-                   (list :candidate candidate :path path
-                         :local nil :local-index nil))))))))
+(defun eglotx-presets-python--scan-toml-line (line multiline)
+  "Scan TOML LINE given active MULTILINE string delimiter.
+MULTILINE is `basic', `literal', or nil.  Strip `#...' comments outside
+strings, track triple-quoted multiline strings, and count `[' / `]' nesting
+outside strings and comments.  Return (CODE NEXT-MULTILINE BRACKET-DELTA)."
+  (let ((len (length line))
+        (index 0)
+        (bracket-delta 0)
+        (keep-start (unless multiline 0))
+        quote escaped chunks)
+    (while (< index len)
+      (let ((ch (aref line index)))
+        (cond
+         ((eq multiline 'basic)
+          (cond
+           (escaped (setq escaped nil index (1+ index)))
+           ((eq ch ?\\) (setq escaped t index (1+ index)))
+           ((and (eq ch ?\")
+                 (<= (+ index 3) len)
+                 (eq (aref line (+ index 1)) ?\")
+                 (eq (aref line (+ index 2)) ?\"))
+            (let ((run 3))
+              (while (and (< (+ index run) len)
+                          (< run 5)
+                          (eq (aref line (+ index run)) ?\"))
+                (cl-incf run))
+              (setq index (+ index run)
+                    multiline nil
+                    keep-start index)))
+           (t (cl-incf index))))
+         ((eq multiline 'literal)
+          (if (and (eq ch ?')
+                   (<= (+ index 3) len)
+                   (eq (aref line (+ index 1)) ?')
+                   (eq (aref line (+ index 2)) ?'))
+              (let ((run 3))
+                (while (and (< (+ index run) len)
+                            (< run 5)
+                            (eq (aref line (+ index run)) ?'))
+                  (cl-incf run))
+                (setq index (+ index run)
+                      multiline nil
+                      keep-start index))
+            (cl-incf index)))
+         (quote
+          (cond
+           (escaped (setq escaped nil))
+           ((and (eq quote ?\") (eq ch ?\\)) (setq escaped t))
+           ((eq ch quote) (setq quote nil)))
+          (cl-incf index))
+         ((eq ch ?#)
+          (when keep-start
+            (push (substring line keep-start index) chunks)
+            (setq keep-start nil))
+          (setq index len))
+         ((eq ch ?\")
+          (if (and (<= (+ index 3) len)
+                   (eq (aref line (+ index 1)) ?\")
+                   (eq (aref line (+ index 2)) ?\"))
+              (progn
+                (when keep-start
+                  (push (substring line keep-start index) chunks)
+                  (setq keep-start nil))
+                (setq multiline 'basic
+                      index (+ index 3)))
+            (setq quote ?\" index (1+ index))))
+         ((eq ch ?')
+          (if (and (<= (+ index 3) len)
+                   (eq (aref line (+ index 1)) ?')
+                   (eq (aref line (+ index 2)) ?'))
+              (progn
+                (when keep-start
+                  (push (substring line keep-start index) chunks)
+                  (setq keep-start nil))
+                (setq multiline 'literal
+                      index (+ index 3)))
+            (setq quote ?' index (1+ index))))
+         ((eq ch ?\[) (cl-incf bracket-delta) (cl-incf index))
+         ((eq ch ?\]) (cl-decf bracket-delta) (cl-incf index))
+         (t (cl-incf index)))))
+    (list (cond
+           ((and keep-start (null chunks)) line)
+           (keep-start
+            (push (substring line keep-start len) chunks)
+            (apply #'concat (nreverse chunks)))
+           (chunks (apply #'concat (nreverse chunks)))
+           (t ""))
+          multiline
+          bracket-delta)))
 
 (defun eglotx-presets-python--pyproject-section-p (text section)
   "Return non-nil when bounded TOML TEXT declares SECTION or a child."
-  (let ((case-fold-search nil))
-    (string-match-p
-     (concat "^[ \t]*\\[" (regexp-quote section)
-             "\\(?:\\.[^]]+\\)?\\][ \t]*\\(?:#.*\\)?$")
-     text)))
-
-(defun eglotx-presets-python--requirement-on-line-p (line package)
-  "Return non-nil when LINE contains an exact quoted PACKAGE requirement."
-  (let* ((case-fold-search nil)
-         (pattern
-          (concat "[\"']" (regexp-quote package)
-                  "\\(?:\\[[^]\"']*\\]\\)?"
-                  "\\(?:[<>=!~; @][^\"']*\\)?[\"']"))
-         (match (string-match pattern line))
-         (comment (string-match "[ \t]#" line)))
-    (and match (or (null comment) (< match comment)))))
+  (let ((case-fold-search nil)
+        (quoted-section (regexp-quote section)))
+    (if (not (string-match-p "\"\"\"\\|'''" text))
+        (string-match-p
+         (concat "^[ \t]*\\[" quoted-section
+                 "\\(?:\\.[^]]+\\)?\\][ \t]*\\(?:#.*\\)?\r?$")
+         text)
+      (let ((header-regexp
+             (concat "^[ \t]*\\[" quoted-section
+                     "\\(?:\\.[^]]+\\)?\\][ \t\r]*\\'"))
+            multiline
+            found)
+        (with-temp-buffer
+          (insert text)
+          (goto-char (point-min))
+          (while (and (not found) (not (eobp)))
+            (let* ((line (buffer-substring-no-properties
+                          (line-beginning-position) (line-end-position)))
+                   (scanned
+                    (eglotx-presets-python--scan-toml-line line multiline)))
+              (setq multiline (nth 1 scanned))
+              (when (string-match-p header-regexp (nth 0 scanned))
+                (setq found t)))
+            (forward-line 1)))
+        found))))
 
 (defun eglotx-presets-python--dependency-section-p (section)
   "Return non-nil when TOML SECTION contains dependency declarations."
@@ -158,107 +207,72 @@ When IDS is non-nil, consider only candidates whose IDs it contains."
       (string-match-p "\\.dependencies\\'" section)
       (string-match-p "dev-dependencies\\'" section)))
 
-(defun eglotx-presets-python--toml-array-closes-p (line)
-  "Return non-nil when LINE closes an array outside strings and comments."
-  (let ((index 0)
-        quote
-        escaped
-        found)
-    (while (and (< index (length line)) (not found))
-      (let ((character (aref line index)))
-        (cond
-         (escaped
-          (setq escaped nil))
-         (quote
-          (cond
-           ((and (eq quote ?\") (eq character ?\\))
-            (setq escaped t))
-           ((eq character quote)
-            (setq quote nil))))
-         ((eq character ?#)
-          (setq index (length line)))
-         ((or (eq character ?\") (eq character ?'))
-          (setq quote character))
-         ((eq character ?\])
-          (setq found t))))
-      (cl-incf index))
-    found))
-
 (defun eglotx-presets-python--toml-dependency-p (text package)
   "Return non-nil when bounded TOML TEXT declares exact PACKAGE dependency."
   (with-temp-buffer
     (insert text)
     (goto-char (point-min))
-    (let ((case-fold-search nil)
-          (section "")
-          array-p
-          found)
+    (let* ((case-fold-search nil)
+           (quoted-package (regexp-quote package))
+           (req-regexp
+            (concat "[\"']" quoted-package
+                    "\\(?:\\[[^]\"']*\\]\\)?"
+                    "\\(?:[<>=!~; @][^\"']*\\)?[\"']"))
+           (key-regexp (concat "^[ \t]*" quoted-package "[ \t]*="))
+           (section "")
+           (array-depth 0)
+           multiline
+           found)
       (while (and (not found) (not (eobp)))
         (let* ((line (buffer-substring-no-properties
                       (line-beginning-position) (line-end-position)))
-               (closes-array
-                (eglotx-presets-python--toml-array-closes-p line)))
+               (scanned
+                (eglotx-presets-python--scan-toml-line line multiline))
+               (code (nth 0 scanned))
+               (next-multiline (nth 1 scanned))
+               (bracket-delta (nth 2 scanned)))
           (cond
-           ((string-match "^[ \t]*\\[\\([^]]+\\)\\]" line)
-            (setq section (match-string 1 line)
-                  array-p nil))
-           ((string-match-p "^[ \t]*#" line))
-           ((and (string-match-p "\\.dependencies\\'" section)
-                 (string-match-p
-                  (concat "^[ \t]*" (regexp-quote package) "[ \t]*=")
-                  line))
+           ((and (= array-depth 0)
+                 (string-match "^[ \t]*\\[\\([^]]+\\)\\][ \t\r]*\\'" code))
+            (setq section (match-string 1 code)))
+           ((string-match-p "\\`[ \t\r]*\\'" code))
+           ((and (= array-depth 0)
+                 (string-match-p "\\.dependencies\\'" section)
+                 (string-match-p key-regexp code))
             (setq found t))
            ((and (eglotx-presets-python--dependency-section-p section)
-                 (eglotx-presets-python--requirement-on-line-p
-                  line package))
+                 (string-match-p req-regexp code))
             (setq found t))
-           ((and (member section '("project" "tool.uv"))
+           ((and (= array-depth 0)
+                 (member section '("project" "tool.uv"))
                  (string-match-p
-                  "^[ \t]*\\(?:dev-\\)?dependencies[ \t]*=" line))
-            (setq array-p (not closes-array)
-                  found
-                  (eglotx-presets-python--requirement-on-line-p
-                   line package)))
-           (array-p
-            (setq found
-                  (eglotx-presets-python--requirement-on-line-p
-                   line package))
-            (when closes-array
-              (setq array-p nil)))))
+                  "^[ \t]*\\(?:dev-\\)?dependencies[ \t]*=" code))
+            (setq array-depth (max 0 bracket-delta)
+                  found (string-match-p req-regexp code)))
+           ((> array-depth 0)
+            (setq found (string-match-p req-regexp code)
+                  array-depth (max 0 (+ array-depth bracket-delta)))))
+          (setq multiline next-multiline))
         (forward-line 1))
       found)))
 
 (defun eglotx-presets-python--configured-ids (context directory)
   "Return Python primary IDs configured by DIRECTORY in CONTEXT."
-  (let* ((ty-file (expand-file-name "ty.toml" directory))
-         (pyright-file (expand-file-name "pyrightconfig.json" directory))
-         (pyrefly-file (expand-file-name "pyrefly.toml" directory))
-         (pyproject-file (expand-file-name "pyproject.toml" directory))
-         (pyproject (eglotx-presets--read-file context pyproject-file))
-         ids)
-    (when (eglotx-presets--regular-file-p context ty-file)
-      (push 'ty ids))
-    (when (eglotx-presets--regular-file-p context pyrefly-file)
-      (push 'pyrefly ids))
-    (when (eglotx-presets--regular-file-p context pyright-file)
-      ;; basedpyright intentionally shares Pyright's configuration format.
-      (setq ids (append ids '(basedpyright pyright))))
+  (let ((pyproject
+         (eglotx-presets--read-file
+          context (expand-file-name "pyproject.toml" directory)))
+        ids)
+    (pcase-dolist (`(,file . ,file-ids) eglotx-presets-python--config-file-ids)
+      (when (eglotx-presets--regular-file-p
+             context (expand-file-name file directory))
+        (dolist (id file-ids)
+          (cl-pushnew id ids))))
     (when pyproject
-      (when (eglotx-presets-python--pyproject-section-p pyproject "tool.ty")
-        (cl-pushnew 'ty ids))
-      (when (eglotx-presets-python--pyproject-section-p
-             pyproject "tool.pyrefly")
-        (cl-pushnew 'pyrefly ids))
-      (when (eglotx-presets-python--pyproject-section-p
-             pyproject "tool.basedpyright")
-        (cl-pushnew 'basedpyright ids))
-      (when (eglotx-presets-python--pyproject-section-p
-             pyproject "tool.pyright")
-        (cl-pushnew 'basedpyright ids)
-        (cl-pushnew 'pyright ids))
-      (when (eglotx-presets-python--pyproject-section-p
-             pyproject "tool.pylsp")
-        (cl-pushnew 'pylsp ids)))
+      (pcase-dolist (`(,section . ,section-ids)
+                     eglotx-presets-python--pyproject-section-ids)
+        (when (eglotx-presets-python--pyproject-section-p pyproject section)
+          (dolist (id section-ids)
+            (cl-pushnew id ids)))))
     ids))
 
 (defun eglotx-presets-python--config-primary (context bin-directories)
@@ -268,23 +282,24 @@ Nearest configuration wins.  Candidate declaration order is the stable
 tie-breaker when one directory configures compatible alternatives."
   (catch 'selected
     (dolist (directory (eglotx-presets--context-directories context))
-      (let ((ids
-             (eglotx-presets-python--configured-ids context directory)))
-        (when ids
-          ;; A configured project-local compatible server still outranks every
-          ;; PATH alternative.  Only consult PATH after checking the complete
-          ;; local candidate set for this nearest configuration.
-          (when-let* ((resolution
-                       (or (eglotx-presets-python--local-primary
-                            context bin-directories ids)
-                           (eglotx-presets-python--path-primary context ids))))
-            (throw 'selected resolution)))))))
+      (when-let* ((ids (eglotx-presets-python--configured-ids context directory))
+                  (candidates
+                   (cl-remove-if-not
+                    (lambda (candidate)
+                      (memq (plist-get candidate :id) ids))
+                    eglotx-presets-python--primary-candidates))
+                  (resolution
+                   (eglotx-presets--select-primary
+                    context candidates bin-directories)))
+        ;; A configured project-local compatible server still outranks every
+        ;; PATH alternative across the candidate set for this nearest config.
+        (throw 'selected resolution)))))
 
 (defun eglotx-presets-python--select-primary (context bin-directories)
   "Resolve exactly one full Python server for CONTEXT."
   (or (eglotx-presets-python--config-primary context bin-directories)
-      (eglotx-presets-python--local-primary context bin-directories)
-      (eglotx-presets-python--path-primary context)))
+      (eglotx-presets--select-primary
+       context eglotx-presets-python--primary-candidates bin-directories)))
 
 (defun eglotx-presets-python--ruff-marker-p (context directory)
   "Return non-nil when DIRECTORY has a structural Ruff config in CONTEXT."
@@ -312,16 +327,6 @@ tie-breaker when one directory configures compatible alternatives."
       (when (eglotx-presets-python--ruff-marker-p context directory)
         (throw 'intent t)))
     nil))
-
-(defun eglotx-presets-python--backend (resolution)
-  "Build the required primary backend from RESOLUTION."
-  (let ((candidate (plist-get resolution :candidate)))
-    (list :name (plist-get candidate :name)
-          :command (cons (plist-get resolution :path)
-                         (copy-sequence
-                          (plist-get candidate :arguments)))
-          :priority 100
-          :required t)))
 
 ;;;###autoload
 (defun eglotx-presets-python-contact (&optional interactive project)
@@ -355,7 +360,7 @@ INTERACTIVE and PROJECT have the common preset-contact semantics documented by
                 context "ruff" ruff-local)))
          backends)
     (when primary
-      (push (eglotx-presets-python--backend primary) backends))
+      (push (eglotx-presets--primary-backend primary) backends))
     (when ruff
       (push (list :name "ruff"
                   :command (list ruff "server")

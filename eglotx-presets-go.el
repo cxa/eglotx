@@ -33,53 +33,33 @@
   "Entry installed for gopls's complete Go document cohort.")
 
 (defconst eglotx-presets-go--golangci-only
-  '(:textDocument/didOpen
-    :textDocument/didChange
-    :textDocument/didClose
-    :textDocument/didSave
-    :workspace/didChangeConfiguration
-    :workspace/didChangeWatchedFiles
-    :workspace/configuration
-    :textDocument/diagnostic)
+  (append eglotx-presets--sync-methods '(:textDocument/diagnostic))
   "Methods allowed for the diagnostic-only GolangCI backend.")
-
-(defun eglotx-presets-go--bin-directories (context)
-  "Return fixed project executable directories for CONTEXT."
-  (eglotx-presets--existing-directories
-   context
-   (apply
-    #'append
-    (mapcar
-     (lambda (directory)
-       (list (expand-file-name "bin/" directory)
-             (expand-file-name ".bin/" directory)))
-     (eglotx-presets--context-directories context)))))
 
 (defun eglotx-presets-go--config-name-p (name)
   "Return non-nil when NAME structurally resembles GolangCI config."
   (let ((segments (eglotx-presets--config-name-segments name))
         (extension (or (file-name-extension name) "")))
-    (and (eglotx-presets--keyword-segment-p "golangci" segments)
+    (and (member "golangci" segments)
          (or (string-prefix-p ".golangci." name)
              (equal segments '("golangci"))
              (member "config" segments))
          (string-match-p "\\`\\(?:json\\|toml\\|ya?ml\\)\\'"
                          extension))))
 
+(defun eglotx-presets-go--config-name-rank (name)
+  "Return deterministic precedence rank for GolangCI config NAME."
+  (let ((segments (eglotx-presets--config-name-segments name)))
+    (cond ((and (string-prefix-p ".golangci." name)
+                (equal segments '("golangci")))
+           0)
+          ((equal segments '("golangci")) 1)
+          (t 2))))
+
 (defun eglotx-presets-go--config-name-less-p (left right)
   "Return non-nil when config name LEFT deterministically precedes RIGHT."
-  (let* ((left-segments (eglotx-presets--config-name-segments left))
-         (right-segments (eglotx-presets--config-name-segments right))
-         (left-rank
-          (cond ((and (string-prefix-p ".golangci." left)
-                      (equal left-segments '("golangci"))) 0)
-                ((equal left-segments '("golangci")) 1)
-                (t 2)))
-         (right-rank
-          (cond ((and (string-prefix-p ".golangci." right)
-                      (equal right-segments '("golangci"))) 0)
-                ((equal right-segments '("golangci")) 1)
-                (t 2))))
+  (let ((left-rank (eglotx-presets-go--config-name-rank left))
+        (right-rank (eglotx-presets-go--config-name-rank right)))
     (if (= left-rank right-rank)
         (string-lessp left right)
       (< left-rank right-rank))))
@@ -107,16 +87,9 @@
     (let ((case-fold-search nil)
           (extension (file-name-extension (car config))))
       (if (string= extension "json")
-          (condition-case nil
-              (let* ((object
-                      (json-parse-string
-                       text :object-type 'hash-table
-                       :array-type 'list :null-object nil
-                       :false-object :json-false))
-                     (version (and (hash-table-p object)
-                                   (gethash "version" object))))
-                (or (equal version 2) (equal version "2")))
-            (error nil))
+          (when-let* ((object (eglotx-presets--parse-json-object text))
+                      (version (gethash "version" object)))
+            (or (equal version 2) (equal version "2")))
         ;; GolangCI's YAML and TOML schema version is a top-level key.  Requiring
         ;; column zero avoids mistaking a nested tool/plugin version for it.
         (string-match-p
@@ -146,7 +119,8 @@
 INTERACTIVE and PROJECT have the common preset-contact semantics documented by
 `eglotx-presets-mode'."
   (let* ((context (eglotx-presets--make-context project))
-         (bin-directories (eglotx-presets-go--bin-directories context))
+         (bin-directories
+          (eglotx-presets--bin-directories context '("bin/" ".bin/")))
          (gopls-local
           (eglotx-presets--context-local-executable
            context "gopls" bin-directories))

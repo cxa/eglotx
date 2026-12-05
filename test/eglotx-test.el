@@ -2422,9 +2422,7 @@ REQUEST-DISPATCHER handles child-to-client requests when supplied."
                           :semanticTokensProvider provider)
                     (eglotx--client-capabilities server)
                     '(:workspace (:semanticTokens (:refreshSupport t))))
-              (setf (eglotx--facade-capabilities server)
-                    (eglotx--combine-capabilities
-                     server (eglotx--backends server)))
+              (eglotx--combine-capabilities server (eglotx--backends server))
               (should
                (eq (gethash :textDocument/semanticTokens/full
                             (eglotx--singleton-providers server))
@@ -2940,7 +2938,6 @@ REQUEST-DISPATCHER handles child-to-client requests when supplied."
         (should (listp full))
         (should (eq (plist-get full :delta) :json-false))
         (should (eq (plist-get semantic :range) :json-false)))
-      (eglotx--pin-singleton-providers server (eglotx--backends server))
       (should (eq (gethash :textDocument/semanticTokens/full
                            (eglotx--singleton-providers server))
                   alpha))
@@ -2998,7 +2995,6 @@ REQUEST-DISPATCHER handles child-to-client requests when supplied."
       (clrhash (eglotx--singleton-providers server))
       (let ((capabilities
              (eglotx--combine-capabilities server (eglotx--backends server))))
-        (setf (eglotx--facade-capabilities server) capabilities)
         (should
          (eq (gethash :textDocument/semanticTokens/full
                       (eglotx--singleton-providers server))

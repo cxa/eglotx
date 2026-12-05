@@ -80,16 +80,25 @@ symbols are `angular', `biome', `eslint', `graphql', `golangci-lint', `ruff',
   (make-symbol "eglotx-presets-cache-miss")
   "Private sentinel used to cache negative discovery results.")
 
+(defconst eglotx-presets--sync-methods
+  '(:textDocument/didOpen
+    :textDocument/didChange
+    :textDocument/didClose
+    :textDocument/didSave
+    :workspace/didChangeConfiguration
+    :workspace/didChangeWatchedFiles
+    :workspace/configuration)
+  "Lifecycle synchronization and configuration methods shared by add-ons.")
+
 (defvar eglotx-presets--fallback-resolver nil
   "Optional function used to preserve a pre-preset Eglot contact.
 The function receives INTERACTIVE and PROJECT arguments.")
 
 (cl-defstruct (eglotx-presets--context
-               (:constructor eglotx-presets--context-create))
+               (:constructor eglotx-presets--context--make))
   "Bounded state for one project contact resolution."
   project
   root
-  start
   directories
   remote-p
   (bytes-read 0)
@@ -99,6 +108,30 @@ The function receives INTERACTIVE and PROJECT arguments.")
   (listing-cache (make-hash-table :test #'equal))
   (local-executable-cache (make-hash-table :test #'equal))
   (path-executable-cache (make-hash-table :test #'equal)))
+
+(cl-defun eglotx-presets--context-create
+    (&key project root ((:start _start)) directories remote-p
+          (bytes-read 0)
+          (attribute-cache (make-hash-table :test #'equal))
+          (text-cache (make-hash-table :test #'equal))
+          (json-cache (make-hash-table :test #'equal))
+          (listing-cache (make-hash-table :test #'equal))
+          (local-executable-cache (make-hash-table :test #'equal))
+          (path-executable-cache (make-hash-table :test #'equal)))
+  "Create a bounded discovery context.
+Accepts and ignores `:start' for compatibility with callers."
+  (eglotx-presets--context--make
+   :project project
+   :root root
+   :directories directories
+   :remote-p remote-p
+   :bytes-read bytes-read
+   :attribute-cache attribute-cache
+   :text-cache text-cache
+   :json-cache json-cache
+   :listing-cache listing-cache
+   :local-executable-cache local-executable-cache
+   :path-executable-cache path-executable-cache))
 
 (defun eglotx-presets--project-root (project)
   "Return PROJECT's normalized root, or the current directory."
@@ -136,7 +169,26 @@ or case difference keeps START from sharing ROOT's lexical prefix."
   (unless (or (equal start root) (string-prefix-p root start))
     (setq start (eglotx-presets--canonical-local-directory start)
           root (eglotx-presets--canonical-local-directory root)))
-  (eglotx-presets--ancestor-directories start root))
+  (cond
+   ((or (equal start root) (string-prefix-p root start))
+    (eglotx-presets--ancestor-directories start root))
+   ((and (not (file-remote-p root))
+         (string-prefix-p (downcase root) (downcase start)))
+    (let ((directory start)
+          directories
+          matched)
+      (while (and directory (not matched)
+                  (< (length directories) eglotx-presets--ancestor-limit))
+        (push directory directories)
+        (if (file-equal-p directory root)
+            (setq matched t)
+          (let ((parent (file-name-directory (directory-file-name directory))))
+            (setq directory (unless (or (null parent) (equal parent directory))
+                              parent)))))
+      (if matched
+          (nreverse directories)
+        (list root))))
+   (t (list root))))
 
 (defun eglotx-presets--ancestor-directories (start root)
   "Return bounded directories from START upward through ROOT, nearest first."
@@ -171,27 +223,32 @@ or case difference keeps START from sharing ROOT's lexical prefix."
     (eglotx-presets--context-create
      :project project
      :root root
-     :start start
      :directories (eglotx-presets--discovery-directories start root)
      :remote-p (file-remote-p root))))
 
-(defun eglotx-presets--cached-attributes (context path)
-  "Return cached file attributes for PATH in CONTEXT, or nil."
-  (let* ((cache (eglotx-presets--context-attribute-cache context))
-         (cached (gethash path cache eglotx-presets--cache-miss)))
+(defun eglotx-presets--cache-get (cache key loader)
+  "Return cached value for KEY in CACHE, calling LOADER on a miss.
+Nil results are negative-cached."
+  (let ((cached (gethash key cache eglotx-presets--cache-miss)))
     (if (not (eq cached eglotx-presets--cache-miss))
         (unless (eq cached 'missing) cached)
-      (let ((attributes
-             (condition-case nil
-                 (let ((value (file-attributes path)))
-                   ;; `file-regular-p' follows symlinks.  Match that behavior
-                   ;; while retaining the target size used by bounded reads.
-                   (if (stringp (car-safe value))
-                       (file-attributes (file-truename path))
-                     value))
-               (file-error nil))))
-        (puthash path (or attributes 'missing) cache)
-        attributes))))
+      (let ((value (funcall loader)))
+        (puthash key (or value 'missing) cache)
+        value))))
+
+(defun eglotx-presets--cached-attributes (context path)
+  "Return cached file attributes for PATH in CONTEXT, or nil."
+  (eglotx-presets--cache-get
+   (eglotx-presets--context-attribute-cache context) path
+   (lambda ()
+     (condition-case nil
+         (let ((value (file-attributes path)))
+           ;; `file-regular-p' follows symlinks.  Match that behavior while
+           ;; retaining the target size used by bounded reads.
+           (if (stringp (car-safe value))
+               (file-attributes (file-truename path))
+             value))
+       (file-error nil)))))
 
 (defun eglotx-presets--regular-file-p (context path)
   "Return non-nil when PATH is a regular file according to CONTEXT."
@@ -215,64 +272,61 @@ or case difference keeps START from sharing ROOT's lexical prefix."
   "Return bounded contents of PATH using CONTEXT, or nil.
 
 Malformed, unreadable, oversized, and over-budget files are negative-cached."
-  (let* ((cache (eglotx-presets--context-text-cache context))
-         (cached (gethash path cache eglotx-presets--cache-miss)))
-    (if (not (eq cached eglotx-presets--cache-miss))
-        (unless (eq cached 'missing) cached)
-      (let* ((attributes (eglotx-presets--cached-attributes context path))
-             (size (and attributes (file-attribute-size attributes)))
-             (remaining (- eglotx-presets--discovery-byte-limit
-                           (eglotx-presets--context-bytes-read context)))
-             value)
-        (when (and attributes
-                   (null (car attributes))
-                   (integerp size)
-                   (<= size eglotx-presets--manifest-size-limit)
-                   (<= size remaining))
-          ;; Reserve the observed size before I/O.  A failing decoder or a file
-          ;; that changes after `file-attributes' must not bypass the aggregate
-          ;; budget repeatedly.  The read itself is capped by both limits.
-          (cl-incf (eglotx-presets--context-bytes-read context) size)
-          (let ((unreserved (- remaining size)))
-            (condition-case nil
-                (with-temp-buffer
-                  (insert-file-contents
-                   path nil 0
-                   (1+ (min eglotx-presets--manifest-size-limit remaining)))
-                  (let* ((text (buffer-string))
-                         (bytes (string-bytes text))
-                         (extra (max 0 (- bytes size))))
-                    (cl-incf (eglotx-presets--context-bytes-read context)
-                             (min extra unreserved))
-                    ;; Recheck actual bytes after the read.  The file may have
-                    ;; grown since `file-attributes', and decoded character
-                    ;; count is not a byte budget for non-ASCII metadata.
-                    (when (and (<= bytes
-                                   eglotx-presets--manifest-size-limit)
-                               (<= bytes remaining))
-                      (setq value text))))
-              ;; The amount consumed by a failed decoder is unknowable.  Spend
-              ;; the remaining reservation so repeated failures stay bounded.
-              (error
-               (cl-incf (eglotx-presets--context-bytes-read context)
-                        unreserved)))))
-        (puthash path (or value 'missing) cache)
-        value))))
+  (eglotx-presets--cache-get
+   (eglotx-presets--context-text-cache context) path
+   (lambda ()
+     (let* ((attributes (eglotx-presets--cached-attributes context path))
+            (size (and attributes (file-attribute-size attributes)))
+            (remaining (- eglotx-presets--discovery-byte-limit
+                          (eglotx-presets--context-bytes-read context)))
+            value)
+       (when (and attributes
+                  (null (car attributes))
+                  (integerp size)
+                  (<= size eglotx-presets--manifest-size-limit)
+                  (<= size remaining))
+         ;; Reserve the observed size before I/O.  A failing decoder or a file
+         ;; that changes after `file-attributes' must not bypass the aggregate
+         ;; budget repeatedly.  The read itself is capped by both limits.
+         (cl-incf (eglotx-presets--context-bytes-read context) size)
+         (let ((unreserved (- remaining size)))
+           (condition-case nil
+               (with-temp-buffer
+                 (insert-file-contents
+                  path nil 0
+                  (1+ (min eglotx-presets--manifest-size-limit remaining)))
+                 (let* ((text (buffer-string))
+                        (bytes (string-bytes text))
+                        (extra (max 0 (- bytes size))))
+                   (cl-incf (eglotx-presets--context-bytes-read context)
+                            (min extra unreserved))
+                   ;; Recheck actual bytes after the read.  The file may have
+                   ;; grown since `file-attributes', and decoded character
+                   ;; count is not a byte budget for non-ASCII metadata.
+                   (when (and (<= bytes eglotx-presets--manifest-size-limit)
+                              (<= bytes remaining))
+                     (setq value text))))
+             ;; The amount consumed by a failed decoder is unknowable.  Spend
+             ;; the remaining reservation so repeated failures stay bounded.
+             (error
+              (cl-incf (eglotx-presets--context-bytes-read context)
+                       unreserved)))))
+       value))))
 
 (defun eglotx-presets--parse-json-object (text)
   "Return JSON object parsed from TEXT, or nil."
-  (condition-case nil
-      (with-temp-buffer
-        (insert text)
-        (goto-char (point-min))
+  (when (and (stringp text)
+             (<= (string-bytes text) eglotx-presets--manifest-size-limit))
+    (condition-case nil
         (let ((parsed
-               (json-parse-buffer
+               (json-parse-string
+                text
                 :object-type 'hash-table
                 :array-type 'list
                 :null-object nil
                 :false-object :json-false)))
-          (and (hash-table-p parsed) parsed)))
-    (error nil)))
+          (and (hash-table-p parsed) parsed))
+      (error nil))))
 
 (defun eglotx-presets--jsonc-normalize (text)
   "Return TEXT with JSONC comments and trailing commas replaced by spaces.
@@ -282,91 +336,79 @@ string is preserved.  It does not evaluate the configuration."
   (with-temp-buffer
     (insert text)
     (goto-char (point-min))
-    (let (in-string escaped)
-      ;; Remove comments before looking for trailing commas.  Replacing each
-      ;; comment with whitespace prevents adjacent tokens from being joined.
+    (let (last-comma)
       (while (not (eobp))
-        (let ((character (char-after))
-              (next (char-after (1+ (point)))))
-          (cond
-           (in-string
+        (skip-chars-forward " \t\r\n")
+        (unless (eobp)
+          (let ((character (char-after)))
             (cond
-             (escaped (setq escaped nil))
-             ((eq character ?\\) (setq escaped t))
-             ((eq character ?\") (setq in-string nil)))
-            (forward-char 1))
-           ((eq character ?\")
-            (setq in-string t)
-            (forward-char 1))
-           ((and (eq character ?/) (eq next ?/))
-            (let ((start (point))
-                  (end (if (search-forward "\n" nil t)
-                           (1- (point))
-                         (point-max))))
-              (delete-region start end)
-              (insert " ")))
-           ((and (eq character ?/) (eq next ?*))
-            (let ((start (point))
-                  (end (if (search-forward "*/" nil t)
-                           (point)
-                         (point-max))))
-              (delete-region start end)
-              (insert " ")))
-           (t (forward-char 1)))))
-      ;; A comma is trailing only when the next non-whitespace character is a
-      ;; closing array or object delimiter outside a string.
-      (goto-char (point-min))
-      (setq in-string nil escaped nil)
-      (while (not (eobp))
-        (let ((character (char-after)))
-          (cond
-           (in-string
-            (cond
-             (escaped (setq escaped nil))
-             ((eq character ?\\) (setq escaped t))
-             ((eq character ?\") (setq in-string nil)))
-            (forward-char 1))
-           ((eq character ?\")
-            (setq in-string t)
-            (forward-char 1))
-           ((eq character ?,)
-            (let ((comma (point)))
-              (save-excursion
-                (forward-char 1)
-                (skip-chars-forward " \t\r\n")
-                (when (memq (char-after) '(?} ?\]))
-                  (delete-region comma (1+ comma))
-                  (goto-char comma)
-                  (insert " "))))
-            (forward-char 1))
-           (t (forward-char 1))))))
+             ((eq character ?\")
+              (setq last-comma nil)
+              (forward-char 1)
+              (while (progn
+                       (skip-chars-forward "^\"\\\\")
+                       (cond
+                        ((eobp) nil)
+                        ((eq (char-after) ?\\)
+                         (if (< (1+ (point)) (point-max))
+                             (forward-char 2)
+                           (goto-char (point-max)))
+                         t)
+                        (t (forward-char 1) nil)))))
+             ((eq character ?/)
+              (let ((next (char-after (1+ (point)))))
+                (cond
+                 ((eq next ?/)
+                  (let ((start (point))
+                        (end (if (search-forward "\n" nil t)
+                                 (1- (point))
+                               (point-max))))
+                    (delete-region start end)
+                    (insert " ")))
+                 ((eq next ?*)
+                  (let ((start (point)))
+                    (forward-char 2)
+                    (let ((end (if (search-forward "*/" nil t)
+                                   (point)
+                                 (point-max))))
+                      (delete-region start end)
+                      (insert " "))))
+                 (t
+                  (setq last-comma nil)
+                  (forward-char 1)))))
+             ((eq character ?,)
+              (setq last-comma (point))
+              (forward-char 1))
+             ((memq character '(?} ?\]))
+              (when last-comma
+                (save-excursion
+                  (goto-char last-comma)
+                  (delete-char 1)
+                  (insert " "))
+                (setq last-comma nil))
+              (forward-char 1))
+             (t
+              (setq last-comma nil)
+              (skip-chars-forward "^] \t\r\n\"/,}")))))))
     (buffer-string)))
 
 (defun eglotx-presets--read-json (context path)
   "Return a bounded JSON object from PATH using CONTEXT, or nil."
-  (let* ((cache (eglotx-presets--context-json-cache context))
-         (cached (gethash path cache eglotx-presets--cache-miss)))
-    (if (not (eq cached eglotx-presets--cache-miss))
-        (unless (eq cached 'missing) cached)
-      (let ((value
-             (when-let* ((text (eglotx-presets--read-file context path)))
-               (eglotx-presets--parse-json-object text))))
-        (puthash path (or value 'missing) cache)
-        value))))
+  (eglotx-presets--cache-get
+   (eglotx-presets--context-json-cache context) path
+   (lambda ()
+     (when-let* ((text (eglotx-presets--read-file context path)))
+       (eglotx-presets--parse-json-object text)))))
 
 (defun eglotx-presets--read-jsonc (context path)
   "Return a bounded JSON-or-JSONC object from PATH using CONTEXT, or nil."
-  (let* ((cache (eglotx-presets--context-json-cache context))
-         (key (cons 'jsonc path))
-         (cached (gethash key cache eglotx-presets--cache-miss)))
-    (if (not (eq cached eglotx-presets--cache-miss))
-        (unless (eq cached 'missing) cached)
-      (let ((value
-             (when-let* ((text (eglotx-presets--read-file context path)))
-               (eglotx-presets--parse-json-object
-                (eglotx-presets--jsonc-normalize text)))))
-        (puthash key (or value 'missing) cache)
-        value))))
+  (eglotx-presets--cache-get
+   (eglotx-presets--context-json-cache context) (cons 'jsonc path)
+   (lambda ()
+     (when-let* ((text (eglotx-presets--read-file context path)))
+       (or (eglotx-presets--parse-json-object text)
+           (eglotx-presets--parse-json-object
+            (eglotx-presets--jsonc-normalize text)))))))
 
 (defun eglotx-presets--read-manifest (path)
   "Read a bounded JSON object from project manifest PATH.
@@ -375,7 +417,7 @@ This compatibility helper owns a one-file context.  Recipes should share the
 contact's context via `eglotx-presets--read-json' instead."
   (let* ((directory (file-name-directory (expand-file-name path)))
          (context (eglotx-presets--context-create
-                   :root directory :start directory
+                   :root directory
                    :directories (list directory)
                    :remote-p (file-remote-p directory))))
     (eglotx-presets--read-json context path)))
@@ -385,28 +427,53 @@ contact's context via `eglotx-presets--read-json' instead."
 
 Results, including failures, are cached in CONTEXT.  Remote directories are
 never enumerated because TRAMP must fetch a complete listing before filtering."
-  (let* ((key (cons directory regexp))
-         (cache (eglotx-presets--context-listing-cache context))
-         (cached (gethash key cache eglotx-presets--cache-miss)))
-    (if (not (eq cached eglotx-presets--cache-miss))
-        (unless (eq cached 'missing) cached)
-      (let ((entries
-             (unless (or (eglotx-presets--context-remote-p context)
-                         (file-remote-p directory))
-               (condition-case nil
-                   (directory-files directory nil regexp t
-                                    eglotx-presets--marker-candidate-limit)
-                 (file-error nil)))))
-        (puthash key (or entries 'missing) cache)
-        entries))))
+  (eglotx-presets--cache-get
+   (eglotx-presets--context-listing-cache context) (cons directory regexp)
+   (lambda ()
+     (unless (or (eglotx-presets--context-remote-p context)
+                 (file-remote-p directory))
+       (let ((case-fold-search nil))
+         (condition-case nil
+             (directory-files directory nil regexp t
+                              eglotx-presets--marker-candidate-limit)
+           (file-error nil)))))))
 
 (defun eglotx-presets--config-name-segments (name)
   "Return punctuation-delimited stem segments in config NAME."
   (split-string (file-name-sans-extension name) "[._-]+" t))
 
-(defun eglotx-presets--keyword-segment-p (keyword segments)
-  "Return non-nil when KEYWORD is a punctuation-delimited SEGMENTS token."
-  (member keyword segments))
+(defun eglotx-presets--find-ancestor-file (context relative)
+  "Return the nearest regular file at RELATIVE in CONTEXT's directories."
+  (cl-some
+   (lambda (directory)
+     (let ((path (expand-file-name relative directory)))
+       (and (eglotx-presets--regular-file-p context path) path)))
+   (eglotx-presets--context-directories context)))
+
+(defun eglotx-presets--bin-directories (context relatives &optional ancestor-limit)
+  "Return existing RELATIVES executable directories for CONTEXT.
+When ANCESTOR-LIMIT is non-nil, probe at most that many nearest directories
+plus the project root."
+  (when eglotx-presets-prefer-project-local-servers
+    (let* ((directories (eglotx-presets--context-directories context))
+           (root (eglotx-presets--context-root context))
+           (bases
+            (if ancestor-limit
+                (let ((nearest
+                       (cl-loop for directory in directories
+                                repeat ancestor-limit
+                                collect directory)))
+                  (if (member root nearest)
+                      nearest
+                    (append nearest (list root))))
+              directories)))
+      (eglotx-presets--existing-directories
+       context
+       (cl-mapcan
+        (lambda (directory)
+          (mapcar (lambda (relative) (expand-file-name relative directory))
+                  relatives))
+        bases)))))
 
 (defun eglotx-presets--exec-suffixes ()
   "Return executable suffixes on Emacs 29 and newer."
@@ -423,14 +490,11 @@ never enumerated because TRAMP must fetch a complete listing before filtering."
     (context program bin-directories)
   "Resolve PROGRAM in BIN-DIRECTORIES once per CONTEXT."
   (when eglotx-presets-prefer-project-local-servers
-    (let* ((key (cons program bin-directories))
-           (cache (eglotx-presets--context-local-executable-cache context))
-           (cached (gethash key cache eglotx-presets--cache-miss)))
-      (if (not (eq cached eglotx-presets--cache-miss))
-          (unless (eq cached 'missing) cached)
-        (let ((path (eglotx-presets--local-executable program bin-directories)))
-          (puthash key (or path 'missing) cache)
-          path)))))
+    (eglotx-presets--cache-get
+     (eglotx-presets--context-local-executable-cache context)
+     (cons program bin-directories)
+     (lambda ()
+       (eglotx-presets--local-executable program bin-directories)))))
 
 (defun eglotx-presets--path-executable (program root)
   "Find PROGRAM on the correct local or remote PATH for ROOT."
@@ -439,14 +503,11 @@ never enumerated because TRAMP must fetch a complete listing before filtering."
 
 (defun eglotx-presets--context-path-executable (context program)
   "Resolve PROGRAM on CONTEXT's PATH once."
-  (let* ((cache (eglotx-presets--context-path-executable-cache context))
-         (cached (gethash program cache eglotx-presets--cache-miss)))
-    (if (not (eq cached eglotx-presets--cache-miss))
-        (unless (eq cached 'missing) cached)
-      (let ((path (eglotx-presets--path-executable
-                   program (eglotx-presets--context-root context))))
-        (puthash program (or path 'missing) cache)
-        path))))
+  (eglotx-presets--cache-get
+   (eglotx-presets--context-path-executable-cache context) program
+   (lambda ()
+     (eglotx-presets--path-executable
+      program (eglotx-presets--context-root context)))))
 
 (defun eglotx-presets--process-path (path)
   "Convert executable PATH into a name suitable for `make-process'."
@@ -458,6 +519,37 @@ never enumerated because TRAMP must fetch a complete listing before filtering."
   (eglotx-presets--process-path
    (or (and eglotx-presets-prefer-project-local-servers local)
        (eglotx-presets--context-path-executable context program))))
+
+(defun eglotx-presets--select-primary (context candidates bin-directories)
+  "Select one primary from ordered CANDIDATES in CONTEXT.
+Each candidate is a plist with `:program'.  Probe BIN-DIRECTORIES nearest-first
+before falling back to PATH.  Return (CANDIDATE . PATH), or nil."
+  (or
+   (when eglotx-presets-prefer-project-local-servers
+     (catch 'selected
+       (dolist (directory bin-directories)
+         (dolist (candidate candidates)
+           (when-let* ((local
+                        (eglotx-presets--context-local-executable
+                         context (plist-get candidate :program)
+                         (list directory))))
+             (throw 'selected
+                    (cons candidate (eglotx-presets--process-path local))))))))
+   (catch 'selected
+     (dolist (candidate candidates)
+       (when-let* ((path
+                    (eglotx-presets--context-resolve-executable
+                     context (plist-get candidate :program) nil)))
+         (throw 'selected (cons candidate path)))))))
+
+(defun eglotx-presets--primary-backend (resolution &optional priority)
+  "Build a required primary backend from RESOLUTION with optional PRIORITY."
+  (let ((candidate (car resolution)))
+    (list :name (plist-get candidate :name)
+          :command (cons (cdr resolution)
+                         (copy-sequence (plist-get candidate :arguments)))
+          :priority (or priority 100)
+          :required t)))
 
 (defun eglotx-presets--path-to-uri (path)
   "Return the LSP URI corresponding to PATH on supported Eglot versions."

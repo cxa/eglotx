@@ -61,6 +61,11 @@
   :group 'eglot
   :prefix "eglotx-")
 
+(defun eglotx--finite-number-p (value)
+  "Return non-nil when VALUE is a finite number."
+  (or (integerp value)
+      (and (floatp value) (not (isnan value)) (< (abs value) 1.0e+INF))))
+
 (defcustom eglotx-shutdown-timeout 1.5
   "Maximum seconds to let all backend processes exit during shutdown.
 
@@ -68,7 +73,7 @@ The grace period is shared by all backends, not repeated for each one.
 Backends still alive afterward are explicitly reported and terminated.
 Unrecoverable facade failures skip this grace period."
   :type 'number
-  :safe (lambda (value) (and (numberp value) (>= value 0)))
+  :safe (lambda (value) (and (eglotx--finite-number-p value) (>= value 0)))
   :group 'eglotx)
 
 (defcustom eglotx-request-timeout 30
@@ -78,7 +83,9 @@ The deadline begins before fan-out.  A backend descriptor can override this
 with `:request-timeout'.  `shutdown' always uses a shorter deadline so Eglot's
 own shutdown deadline remains authoritative."
   :type '(choice number (const :tag "No facade deadline" nil))
-  :safe (lambda (value) (or (null value) (and (numberp value) (> value 0))))
+  :safe (lambda (value)
+          (or (null value)
+              (and (eglotx--finite-number-p value) (> value 0))))
   :group 'eglotx)
 
 (defcustom eglotx-backend-events-buffer-size 0
@@ -246,19 +253,54 @@ limit is per facade and independent from ordinary Eglot requests."
 (define-error 'eglotx-configuration-error "Invalid Eglotx configuration"
   'eglotx-error)
 
-(cl-defstruct (eglotx--ledger-node
-               (:constructor eglotx--ledger-node-create))
-  "One key in an exact, insertion-ordered ledger."
-  key
-  previous
-  next)
+(cl-defstruct eglotx--dll-node
+  "Base link fields for intrusive O(1) hash-indexed lists."
+  previous next)
 
-(cl-defstruct (eglotx--ledger
-               (:constructor eglotx--ledger-create))
-  "An O(1) keyed ledger with deterministic FIFO retirement order."
-  nodes
-  head
-  tail)
+(cl-defstruct eglotx--dll
+  "Base doubly-linked list paired with an O(1) hash index."
+  nodes head tail)
+
+(cl-defsubst eglotx--dll-unlink (dll node)
+  "Detach NODE from DLL in O(1)."
+  (let ((prev (eglotx--dll-node-previous node))
+        (next (eglotx--dll-node-next node)))
+    (if prev (setf (eglotx--dll-node-next prev) next)
+      (setf (eglotx--dll-head dll) next))
+    (if next (setf (eglotx--dll-node-previous next) prev)
+      (setf (eglotx--dll-tail dll) prev))
+    (setf (eglotx--dll-node-previous node) nil
+          (eglotx--dll-node-next node) nil)))
+
+(cl-defsubst eglotx--dll-push-front (dll node)
+  "Insert detached NODE at the head of DLL."
+  (let ((head (eglotx--dll-head dll)))
+    (setf (eglotx--dll-node-next node) head)
+    (when head (setf (eglotx--dll-node-previous head) node))
+    (setf (eglotx--dll-head dll) node)
+    (unless (eglotx--dll-tail dll) (setf (eglotx--dll-tail dll) node))))
+
+(cl-defsubst eglotx--dll-push-back (dll node)
+  "Append detached NODE at the tail of DLL."
+  (let ((tail (eglotx--dll-tail dll)))
+    (setf (eglotx--dll-node-previous node) tail)
+    (if tail (setf (eglotx--dll-node-next tail) node)
+      (setf (eglotx--dll-head dll) node))
+    (setf (eglotx--dll-tail dll) node)))
+
+(defun eglotx--dll-clear (dll)
+  "Discard every key and link in DLL."
+  (clrhash (eglotx--dll-nodes dll))
+  (setf (eglotx--dll-head dll) nil (eglotx--dll-tail dll) nil))
+
+(cl-defstruct (eglotx--ledger-node (:include eglotx--dll-node)
+                                   (:constructor eglotx--ledger-node-create))
+  "One key in an exact, insertion-ordered ledger."
+  key)
+
+(cl-defstruct (eglotx--ledger (:include eglotx--dll)
+                              (:constructor eglotx--ledger-create))
+  "An O(1) keyed ledger with deterministic FIFO retirement order.")
 
 (defun eglotx--make-ledger ()
   "Return an empty exact ledger."
@@ -266,92 +308,59 @@ limit is per facade and independent from ordinary Eglot requests."
 
 (defun eglotx--ledger-add (ledger key)
   "Append absent KEY to LEDGER without reordering an existing entry."
-  (let ((nodes (eglotx--ledger-nodes ledger)))
+  (let ((nodes (eglotx--dll-nodes ledger)))
     (unless (gethash key nodes)
-      (let* ((tail (eglotx--ledger-tail ledger))
-             (node (eglotx--ledger-node-create :key key :previous tail)))
-        (if tail
-            (setf (eglotx--ledger-node-next tail) node)
-          (setf (eglotx--ledger-head ledger) node))
-        (setf (eglotx--ledger-tail ledger) node)
-        (puthash key node nodes)))
-    key))
+      (let ((node (eglotx--ledger-node-create :key key)))
+        (eglotx--dll-push-back ledger node)
+        (puthash key node nodes))))
+  key)
 
 (defun eglotx--ledger-remove (ledger key)
   "Remove KEY from LEDGER in O(1), returning non-nil when present."
-  (let* ((nodes (eglotx--ledger-nodes ledger))
+  (let* ((nodes (eglotx--dll-nodes ledger))
          (node (gethash key nodes)))
     (when node
-      (let ((previous (eglotx--ledger-node-previous node))
-            (next (eglotx--ledger-node-next node)))
-        (if previous
-            (setf (eglotx--ledger-node-next previous) next)
-          (setf (eglotx--ledger-head ledger) next))
-        (if next
-            (setf (eglotx--ledger-node-previous next) previous)
-          (setf (eglotx--ledger-tail ledger) previous))
-        (remhash key nodes)
-        t))))
+      (eglotx--dll-unlink ledger node)
+      (remhash key nodes)
+      t)))
 
 (defun eglotx--ledger-peek (ledger)
   "Return the oldest live key in LEDGER, or nil."
-  (when-let* ((head (eglotx--ledger-head ledger)))
+  (when-let* ((head (eglotx--dll-head ledger)))
     (eglotx--ledger-node-key head)))
 
 (defun eglotx--ledger-count (ledger)
   "Return the number of live keys in LEDGER."
-  (hash-table-count (eglotx--ledger-nodes ledger)))
+  (hash-table-count (eglotx--dll-nodes ledger)))
 
 (defun eglotx--ledger-clear (ledger)
   "Discard every key in LEDGER."
-  (clrhash (eglotx--ledger-nodes ledger))
-  (setf (eglotx--ledger-head ledger) nil
-        (eglotx--ledger-tail ledger) nil))
+  (eglotx--dll-clear ledger))
 
 (cl-defstruct (eglotx--owner-cache-node
+               (:include eglotx--dll-node)
                (:constructor eglotx--owner-cache-node-create))
   "One token in an exact, bounded owner cache."
-  token
-  previous
-  next)
+  token)
 
-(cl-defstruct (eglotx--owner-cache
-               (:constructor eglotx--owner-cache-create))
+(cl-defstruct (eglotx--owner-cache (:include eglotx--dll)
+                                   (:constructor eglotx--owner-cache-create))
   "An intrusive newest-first owner cache with O(1) unlink and eviction."
   limit
-  nodes
-  head
-  tail
   (count 0))
 
-(cl-defstruct (eglotx--backend
-               (:constructor eglotx--backend-create))
-  id
-  name
-  command
-  process-factory
-  priority
-  order
-  required
-  predicate
-  initialization-options
-  settings
-  environment
-  only
-  languages
-  language-table
-  notification-handlers
-  request-timeout
-  connection
-  state
-  capabilities
-  server-info
-  text-sync
-  registration-methods
-  static-capability-selectors
-  progress-forward
-  progress-reverse
-  progress-active
+(defun eglotx--owner-cache-clear (cache)
+  "Reset all entries in owner CACHE."
+  (when cache
+    (eglotx--dll-clear cache)
+    (setf (eglotx--owner-cache-count cache) 0)))
+
+(cl-defstruct (eglotx--backend (:constructor eglotx--backend-create))
+  id name command process-factory priority order required initialization-options
+  settings environment only languages language-table notification-handlers
+  request-timeout connection state capabilities server-info text-sync
+  registration-methods static-capability-selectors progress-forward
+  progress-reverse progress-active
   (ledgers (vector (eglotx--make-ledger)
                    (eglotx--make-ledger)
                    (eglotx--make-ledger)))
@@ -383,60 +392,35 @@ limit is per facade and independent from ordinary Eglot requests."
 (cl-defstruct (eglotx--diagnostic-batch
                (:constructor eglotx--diagnostic-batch-create))
   "A contiguous, generation-aware batch of diagnostic notifications."
-  table
-  order
-  (next-entry 0)
-  phase
-  latest-by-uri
-  uri-order)
+  table order (next-entry 0) phase latest-by-uri uri-order)
 
 (cl-defstruct (eglotx--backend-retirement
                (:constructor eglotx--backend-retirement-create))
   "Incremental diagnostic retirement for one failed optional backend."
-  backend
-  (phase 'owners)
-  push-seen
-  aggregate-seen
-  retraction-head
-  retraction-tail
-  refresh-p
-  ownership-cleaned-p
-  (retry-count 0)
-  retry-timer
-  reset-buffers
-  surviving-pull-p)
+  backend (phase 'owners) push-seen aggregate-seen retraction-head
+  retraction-tail refresh-p ownership-cleaned-p (retry-count 0)
+  retry-timer reset-buffers surviving-pull-p)
 
 (cl-defstruct (eglotx--diagnostic-publication
                (:constructor eglotx--diagnostic-publication-create))
   "One deferred diagnostic publication with its ingress lifecycle identity."
-  backend
-  params
-  document
-  generation
-  mutation-epoch
-  validated-p)
+  backend params document generation mutation-epoch)
 
 (cl-defstruct (eglotx--diagnostic-uri-node
+               (:include eglotx--dll-node)
                (:constructor eglotx--diagnostic-uri-node-create))
   "One unopened URI in the Diagnostics Hub's exact LRU ledger."
-  uri
-  previous
-  next
-  projected-p)
+  uri projected-p)
 
 (cl-defstruct (eglotx--diagnostic-cursor
                (:constructor eglotx--diagnostic-cursor-create))
   "One facade pull-diagnostic cursor with per-backend child values."
-  uri
-  document
-  generation
-  values)
+  uri document generation values)
 
 (cl-defstruct (eglotx--diagnostic-child-cursor
                (:constructor eglotx--diagnostic-child-cursor-create))
   "One child diagnostic result ID and its backend-local document spelling."
-  result-id
-  uri)
+  result-id uri)
 
 (defconst eglotx--diagnostic-cursor-limit 4096
   "Maximum live pull-diagnostic cursors retained by one facade session.")
@@ -447,28 +431,11 @@ limit is per facade and independent from ordinary Eglot requests."
 (defconst eglotx--missing-value (make-symbol "eglotx-missing-value")
   "Uninterned sentinel shared by allocation-sensitive hash-table lookups.")
 
-(cl-defstruct (eglotx--request
-               (:constructor eglotx--request-create))
-  id
-  method
-  params
-  document-uri
-  document
-  document-generation
-  document-mutation-epoch
-  owner
-  owner-token-shared-p
-  policy
-  targets
-  pending
-  results
-  child-ids
-  progress-mappings
-  symbol-validations
-  symbol-validation-token
-  timer
-  cancelled
-  completed)
+(cl-defstruct (eglotx--request (:constructor eglotx--request-create))
+  id method params document-uri document document-generation
+  document-mutation-epoch owner owner-token-shared-p policy targets pending
+  results child-ids progress-mappings symbol-validations
+  symbol-validation-token timer cancelled completed)
 
 (cl-defstruct (eglotx--symbol-walker
                (:constructor eglotx--symbol-walker-create))
@@ -478,17 +445,11 @@ limit is per facade and independent from ordinary Eglot requests."
 (cl-defstruct (eglotx--direct-request
                (:constructor eglotx--direct-request-create))
   "One bounded request owned by an explicit backend notification adapter."
-  token
-  source
-  target
-  child-id
-  success-function
-  error-function)
+  token source target child-id success-function error-function)
 
 (cl-defstruct (eglotx--inbound-request
                (:constructor eglotx--inbound-request-create))
   "One active server-to-client request on a child connection."
-  id
   tag
   cancelled-p)
 
@@ -504,173 +465,124 @@ request dispatcher, so Eglotx captures it at the receive boundary.")
 (defvar eglotx--current-inbound-request nil
   "Dynamically bound deepest child request handler on the current stack.")
 
-(cl-defstruct (eglotx--document
-               (:constructor eglotx--document-create))
-  uri
-  version
-  generation
-  language-id
-  text
-  tokens
-  owner-ring
-  completion-ring)
+(cl-defstruct (eglotx--document (:constructor eglotx--document-create))
+  uri version generation language-id text tokens owner-ring completion-ring)
 
-(cl-defstruct (eglotx--owner
-               (:constructor eglotx--owner-create))
-  backend
-  kind
-  data
-  data-present-p
-  source
-  source-present-p
-  uri
-  generation
-  command
-  container)
+(cl-defstruct (eglotx--owner (:constructor eglotx--owner-create))
+  backend kind data data-present-p source source-present-p
+  uri generation command container)
 
 (cl-defstruct (eglotx--completion-segment
                (:constructor eglotx--completion-segment-create))
   "One backend's contiguous range in a merged completion response."
-  backend
-  start
-  end
-  default-data
-  default-edit-range
-  data
-  token)
+  backend start end default-data default-edit-range data token)
 
 (cl-defstruct (eglotx--completion-batch
                (:constructor eglotx--completion-batch-create))
   "Compact resolve ownership for one whole completion response."
-  prefix
-  uri
-  generation
-  document
-  size
-  segments
-  ring)
+  prefix uri generation document size segments ring)
 
 (defconst eglotx--method-policies
-  '((:initialize
-     :route all :merge initialize)
-    (:shutdown
-     :route all :merge shutdown)
-    (:textDocument/completion
-     :capability :completionProvider :route collect :merge completion
-     :affinity t :commands t)
-    (:completionItem/resolve
-     :capability :completionProvider :route owner :merge first
-     :affinity t :commands t :resolve t)
-    (:textDocument/hover
-     :capability :hoverProvider :route collect :merge hover)
-    (:textDocument/signatureHelp
-     :capability :signatureHelpProvider :route exclusive :merge first)
-    (:textDocument/declaration
-     :capability :declarationProvider :route collect :merge locations)
-    (:textDocument/definition
-     :capability :definitionProvider :route collect :merge locations)
-    (:textDocument/typeDefinition
-     :capability :typeDefinitionProvider :route collect :merge locations)
-    (:textDocument/implementation
-     :capability :implementationProvider :route collect :merge locations)
-    (:textDocument/references
-     :capability :referencesProvider :route collect :merge locations)
-    (:textDocument/documentHighlight
-     :capability :documentHighlightProvider :route collect :merge append)
-    (:textDocument/documentSymbol
-     ;; LSP permits either DocumentSymbol[] or SymbolInformation[] here.  Two
-     ;; independently valid children can choose different shapes, so never
-     ;; concatenate their arrays into an invalid heterogeneous result.
-     :capability :documentSymbolProvider :route exclusive :merge first)
-    (:textDocument/codeAction
-     :capability :codeActionProvider :route collect :merge append
-     :affinity t :commands t)
-    (:codeAction/resolve
-     :capability :codeActionProvider :route owner :merge first
-     :affinity t :commands t :resolve t)
-    (:textDocument/codeLens
-     :capability :codeLensProvider :route collect :merge append
-     :affinity t :commands t)
-    (:codeLens/resolve
-     :capability :codeLensProvider :route owner :merge first
-     :affinity t :commands t :resolve t)
-    (:textDocument/documentLink
-     :capability :documentLinkProvider :route collect :merge append
-     :affinity t)
-    (:documentLink/resolve
-     :capability :documentLinkProvider :route owner :merge first
-     :affinity t :resolve t)
-    (:textDocument/documentColor
-     :capability :colorProvider :route collect :merge append)
-    (:textDocument/colorPresentation
-     :capability :colorProvider :route collect :merge append)
-    (:textDocument/foldingRange
-     :capability :foldingRangeProvider :route collect :merge append)
-    (:textDocument/selectionRange
-     :capability :selectionRangeProvider :route exclusive :merge first)
-    (:textDocument/linkedEditingRange
-     :capability :linkedEditingRangeProvider :route exclusive :merge first)
-    (:textDocument/prepareCallHierarchy
-     :capability :callHierarchyProvider :route collect :merge append :affinity t)
-    (:callHierarchy/incomingCalls
-     :capability :callHierarchyProvider :route owner :merge hierarchy-calls
-     :item-key :from)
-    (:callHierarchy/outgoingCalls
-     :capability :callHierarchyProvider :route owner :merge hierarchy-calls
-     :item-key :to)
-    (:textDocument/prepareTypeHierarchy
-     :capability :typeHierarchyProvider :route collect :merge append :affinity t)
-    (:typeHierarchy/supertypes
-     :capability :typeHierarchyProvider :route owner :merge append :affinity t)
-    (:typeHierarchy/subtypes
-     :capability :typeHierarchyProvider :route owner :merge append :affinity t)
-    (:textDocument/inlayHint
-     :capability :inlayHintProvider :route collect :merge append
-     :affinity t :commands t)
-    (:inlayHint/resolve
-     :capability :inlayHintProvider :route owner :merge first
-     :affinity t :commands t :resolve t)
-    (:textDocument/inlineValue
-     :capability :inlineValueProvider :route collect :merge append)
-    (:textDocument/inlineCompletion
-     :capability :inlineCompletionProvider :route exclusive :merge first
-     :commands t)
-    (:textDocument/moniker
-     :capability :monikerProvider :route collect :merge append)
-    (:textDocument/diagnostic
-     :capability :diagnosticProvider :route collect :merge diagnostic)
-    (:workspace/symbol
-     :capability :workspaceSymbolProvider :route collect :merge append
-     :affinity t)
-    (:workspaceSymbol/resolve
-     :capability :workspaceSymbolProvider :route owner :merge first
-     :affinity t :resolve t)
-    (:workspace/executeCommand
-     :capability :executeCommandProvider :route command :merge first)
-    (:workspace/willCreateFiles
-     :capability :workspace :route exclusive :merge first)
-    (:workspace/willRenameFiles
-     :capability :workspace :route exclusive :merge first)
-    (:workspace/willDeleteFiles
-     :capability :workspace :route exclusive :merge first)
-    (:textDocument/formatting
-     :capability :documentFormattingProvider :route exclusive :merge first)
-    (:textDocument/rangeFormatting
-     :capability :documentRangeFormattingProvider :route exclusive :merge first)
-    (:textDocument/onTypeFormatting
-     :capability :documentOnTypeFormattingProvider :route exclusive :merge first)
-    (:textDocument/rename
-     :capability :renameProvider :route exclusive :merge first)
-    (:textDocument/prepareRename
-     :capability :renameProvider :route exclusive :merge first)
-    (:textDocument/willSaveWaitUntil
-     :capability :textDocumentSync :route exclusive :merge first)
-    (:textDocument/semanticTokens/full
-     :capability :semanticTokensProvider :route exclusive :merge first)
-    (:textDocument/semanticTokens/full/delta
-     :capability :semanticTokensProvider :route exclusive :merge first)
-    (:textDocument/semanticTokens/range
-     :capability :semanticTokensProvider :route exclusive :merge first))
+  '((:initialize :route all :merge initialize)
+    (:shutdown :route all :merge shutdown)
+    (:textDocument/completion :capability :completionProvider
+     :route collect :merge completion :affinity t :commands t)
+    (:completionItem/resolve :capability :completionProvider
+     :route owner :merge first :affinity t :commands t :resolve t)
+    (:textDocument/hover :capability :hoverProvider :route collect :merge hover)
+    (:textDocument/signatureHelp :capability :signatureHelpProvider
+     :route exclusive :merge first)
+    (:textDocument/declaration :capability :declarationProvider
+     :route collect :merge locations)
+    (:textDocument/definition :capability :definitionProvider
+     :route collect :merge locations)
+    (:textDocument/typeDefinition :capability :typeDefinitionProvider
+     :route collect :merge locations)
+    (:textDocument/implementation :capability :implementationProvider
+     :route collect :merge locations)
+    (:textDocument/references :capability :referencesProvider
+     :route collect :merge locations)
+    (:textDocument/documentHighlight :capability :documentHighlightProvider
+     :route collect :merge append)
+    ;; LSP permits DocumentSymbol[] or SymbolInformation[]; never mix shapes.
+    (:textDocument/documentSymbol :capability :documentSymbolProvider
+     :route exclusive :merge first)
+    (:textDocument/codeAction :capability :codeActionProvider
+     :route collect :merge append :affinity t :commands t)
+    (:codeAction/resolve :capability :codeActionProvider
+     :route owner :merge first :affinity t :commands t :resolve t)
+    (:textDocument/codeLens :capability :codeLensProvider
+     :route collect :merge append :affinity t :commands t)
+    (:codeLens/resolve :capability :codeLensProvider
+     :route owner :merge first :affinity t :commands t :resolve t)
+    (:textDocument/documentLink :capability :documentLinkProvider
+     :route collect :merge append :affinity t)
+    (:documentLink/resolve :capability :documentLinkProvider
+     :route owner :merge first :affinity t :resolve t)
+    (:textDocument/documentColor :capability :colorProvider
+     :route collect :merge append)
+    (:textDocument/colorPresentation :capability :colorProvider
+     :route collect :merge append)
+    (:textDocument/foldingRange :capability :foldingRangeProvider
+     :route collect :merge append)
+    (:textDocument/selectionRange :capability :selectionRangeProvider
+     :route exclusive :merge first)
+    (:textDocument/linkedEditingRange :capability :linkedEditingRangeProvider
+     :route exclusive :merge first)
+    (:textDocument/prepareCallHierarchy :capability :callHierarchyProvider
+     :route collect :merge append :affinity t)
+    (:callHierarchy/incomingCalls :capability :callHierarchyProvider
+     :route owner :merge hierarchy-calls :item-key :from)
+    (:callHierarchy/outgoingCalls :capability :callHierarchyProvider
+     :route owner :merge hierarchy-calls :item-key :to)
+    (:textDocument/prepareTypeHierarchy :capability :typeHierarchyProvider
+     :route collect :merge append :affinity t)
+    (:typeHierarchy/supertypes :capability :typeHierarchyProvider
+     :route owner :merge append :affinity t)
+    (:typeHierarchy/subtypes :capability :typeHierarchyProvider
+     :route owner :merge append :affinity t)
+    (:textDocument/inlayHint :capability :inlayHintProvider
+     :route collect :merge append :affinity t :commands t)
+    (:inlayHint/resolve :capability :inlayHintProvider
+     :route owner :merge first :affinity t :commands t :resolve t)
+    (:textDocument/inlineValue :capability :inlineValueProvider
+     :route collect :merge append)
+    (:textDocument/inlineCompletion :capability :inlineCompletionProvider
+     :route exclusive :merge first :commands t)
+    (:textDocument/moniker :capability :monikerProvider
+     :route collect :merge append)
+    (:textDocument/diagnostic :capability :diagnosticProvider
+     :route collect :merge diagnostic)
+    (:workspace/symbol :capability :workspaceSymbolProvider
+     :route collect :merge append :affinity t)
+    (:workspaceSymbol/resolve :capability :workspaceSymbolProvider
+     :route owner :merge first :affinity t :resolve t)
+    (:workspace/executeCommand :capability :executeCommandProvider
+     :route command :merge first)
+    (:workspace/willCreateFiles :capability :workspace
+     :route exclusive :merge first)
+    (:workspace/willRenameFiles :capability :workspace
+     :route exclusive :merge first)
+    (:workspace/willDeleteFiles :capability :workspace
+     :route exclusive :merge first)
+    (:textDocument/formatting :capability :documentFormattingProvider
+     :route exclusive :merge first)
+    (:textDocument/rangeFormatting :capability :documentRangeFormattingProvider
+     :route exclusive :merge first)
+    (:textDocument/onTypeFormatting :capability :documentOnTypeFormattingProvider
+     :route exclusive :merge first)
+    (:textDocument/rename :capability :renameProvider
+     :route exclusive :merge first)
+    (:textDocument/prepareRename :capability :renameProvider
+     :route exclusive :merge first)
+    (:textDocument/willSaveWaitUntil :capability :textDocumentSync
+     :route exclusive :merge first)
+    (:textDocument/semanticTokens/full :capability :semanticTokensProvider
+     :route exclusive :merge first)
+    (:textDocument/semanticTokens/full/delta :capability :semanticTokensProvider
+     :route exclusive :merge first)
+    (:textDocument/semanticTokens/range :capability :semanticTokensProvider
+     :route exclusive :merge first))
   "Built-in request routing and combination policies.")
 
 (defconst eglotx--method-policy-table
@@ -678,6 +590,41 @@ request dispatcher, so Eglotx captures it at the receive boundary.")
     (dolist (entry eglotx--method-policies table)
       (puthash (car entry) (cdr entry) table)))
   "Constant-time lookup table derived from `eglotx--method-policies'.")
+
+(defconst eglotx--capability-primary-method-table
+  (let ((table (make-hash-table :test #'eq)))
+    (dolist (entry eglotx--method-policies table)
+      (let ((policy (cdr entry)))
+        (when-let* ((cap (plist-get policy :capability))
+                    ((not (plist-get policy :resolve)))
+                    ((not (gethash cap table))))
+          (puthash cap (car entry) table)))))
+  "Constant-time map from capability keyword to primary request method.")
+
+(defconst eglotx--capability-resolve-method-table
+  (let ((table (make-hash-table :test #'eq)))
+    (dolist (entry eglotx--method-policies table)
+      (let ((policy (cdr entry)))
+        (when-let* ((cap (plist-get policy :capability))
+                    ((plist-get policy :resolve)))
+          (puthash cap (car entry) table)))))
+  "Constant-time map from capability keyword to resolve method.")
+
+(defconst eglotx--known-capability-table
+  (let ((table (make-hash-table :test #'eq)))
+    (dolist (cap '(:textDocumentSync :workspace :notebookDocumentSync
+                   :positionEncoding))
+      (puthash cap t table))
+    (dolist (entry eglotx--method-policies table)
+      (when-let* ((cap (plist-get (cdr entry) :capability)))
+        (puthash cap t table))))
+  "Constant-time set of capabilities with an explicit Eglotx policy.")
+
+(defconst eglotx--owner-route-methods
+  (cl-loop for entry in eglotx--method-policies
+           when (eq (plist-get (cdr entry) :route) 'owner)
+           collect (car entry))
+  "LSP methods routed by owned parameter tokens.")
 
 (defconst eglotx--lifecycle-methods
   '(:initialize :initialized :shutdown :exit :$/cancelRequest)
@@ -703,19 +650,6 @@ request dispatcher, so Eglotx captures it at the receive boundary.")
     :textDocument/semanticTokens/range)
   "Semantic-token methods that must share one provider and legend.")
 
-(defconst eglotx--static-registration-capabilities
-  '(:declarationProvider :typeDefinitionProvider :implementationProvider
-    :colorProvider :foldingRangeProvider :selectionRangeProvider
-    :callHierarchyProvider :linkedEditingRangeProvider
-    :semanticTokensProvider :typeHierarchyProvider :inlineValueProvider
-    :inlayHintProvider :diagnosticProvider :notebookDocumentSync
-    :inlineCompletionProvider)
-  "Server capabilities whose option object may contain a child-local `:id'.
-
-Static registration IDs are scoped to one client/server connection.  Eglotx
-negotiates one aggregate capability instead of registering each initialize
-result, so a raw child ID can never be a valid facade registration identity.")
-
 (defconst eglotx--static-registration-method-map
   '((:declarationProvider . :textDocument/declaration)
     (:typeDefinitionProvider . :textDocument/typeDefinition)
@@ -734,6 +668,10 @@ result, so a raw child ID can never be a valid facade registration identity.")
     (:inlineCompletionProvider . :textDocument/inlineCompletion))
   "Static server capability to LSP registration-method mapping.")
 
+(defconst eglotx--static-registration-capabilities
+  (mapcar #'car eglotx--static-registration-method-map)
+  "Server capabilities whose option object may contain a child-local `:id'.")
+
 (defconst eglotx--document-selector-method-map
   (append
    (seq-remove
@@ -747,6 +685,45 @@ For example, MonikerOptions extends TextDocumentRegistrationOptions and thus
 has `:documentSelector', but it does not extend StaticRegistrationOptions and
 cannot carry a connection-local `:id'.")
 
+(defconst eglotx--symbol-method-key-table
+  (let ((table (make-hash-table :test #'eq)))
+    (cl-flet ((seed (kw)
+                (let ((bare (intern (substring (symbol-name kw) 1))))
+                  (puthash kw kw table)
+                  (puthash bare kw table))))
+      (dolist (entry eglotx--method-policies) (seed (car entry)))
+      (dolist (kw eglotx--lifecycle-methods) (seed kw))
+      (dolist (entry eglotx--workspace-file-operation-methods) (seed (car entry)))
+      (dolist (kw eglotx--notebook-sync-methods) (seed kw))
+      (dolist (kw '(:textDocument/didOpen :textDocument/didChange
+                    :textDocument/didClose :textDocument/didSave
+                    :textDocument/willSave :textDocument/publishDiagnostics
+                    :workspace/didChangeConfiguration
+                    :workspace/didChangeWatchedFiles
+                    :workspace/didChangeWorkspaceFolders
+                    :workspace/configuration
+                    :workspace/semanticTokens/refresh
+                    :client/registerCapability :client/unregisterCapability
+                    :window/workDoneProgress/create
+                    :window/workDoneProgress/cancel
+                    :window/logMessage :window/showMessage
+                    :$/progress :$/streamDiagnostics))
+        (seed kw)))
+    table)
+  "Memoized symbol -> keyword method key cache.")
+
+(defconst eglotx--string-method-key-table
+  (let ((table (make-hash-table :test #'equal)))
+    (maphash (lambda (k v)
+               (when (keywordp k)
+                 (puthash (substring (symbol-name k) 1) v table)))
+             eglotx--symbol-method-key-table)
+    table)
+  "Memoized string -> keyword method key cache.")
+
+(defvar eglotx--glob-predicate-cache (make-hash-table :test #'equal)
+  "Bounded cache from glob pattern string to compiled predicate.")
+
 (defconst eglotx--empty-provider 'eglotx--empty-provider
   "Internal marker for a present capability whose JSON object was empty.")
 
@@ -759,82 +736,53 @@ cannot carry a connection-local `:id'.")
 
 (defclass eglotx-server (eglot-lsp-server)
   ((backend-specs
-    :initarg :backend-specs
-    :initform nil
+    :initarg :backend-specs :initform nil
     :documentation "Backend descriptors supplied by `eglotx-contact'.")
-   (servers
-    :initarg :servers
-    :initform nil
-    :documentation "Raw class-contact alias for `backend-specs'.")
-   (backends
-    :initform nil
-    :accessor eglotx--backends)
+   (backends :initform nil :accessor eglotx--backends)
    (backend-table
-    :initform (make-hash-table :test #'equal)
-    :accessor eglotx--backend-table)
+    :initform (make-hash-table :test #'equal) :accessor eglotx--backend-table)
    (backend-id-table
     :initform (make-hash-table :test #'equal)
     :accessor eglotx--backend-id-table)
-   (state
-    :initform 'new
-    :accessor eglotx--state)
-   (requests
-    :initform (make-hash-table :test #'eql)
-    :accessor eglotx--requests)
+   (state :initform 'new :accessor eglotx--state)
+   (requests :initform (make-hash-table :test #'eql) :accessor eglotx--requests)
    (direct-requests
     :initform (make-hash-table :test #'eql)
     :accessor eglotx--direct-requests)
-   (next-direct-token
-    :initform 0
-    :accessor eglotx--next-direct-token)
-   (direct-request-total
-    :initform 0
-    :accessor eglotx--direct-request-total)
-   (work-head
-    :initform nil
-    :accessor eglotx--work-head)
-   (work-tail
-    :initform nil
-    :accessor eglotx--work-tail)
-   (work-timer
-    :initform nil
-    :accessor eglotx--work-timer)
-   (work-running-p
-    :initform nil
-    :accessor eglotx--work-running-p)
+   (next-direct-token :initform 0 :accessor eglotx--next-direct-token)
+   (direct-request-total :initform 0 :accessor eglotx--direct-request-total)
+   (work-head :initform nil :accessor eglotx--work-head)
+   (work-tail :initform nil :accessor eglotx--work-tail)
+   (work-timer :initform nil :accessor eglotx--work-timer)
+   (work-running-p :initform nil :accessor eglotx--work-running-p)
    (documents
-    :initform (make-hash-table :test #'equal)
-    :accessor eglotx--documents)
+    :initform (make-hash-table :test #'equal) :accessor eglotx--documents)
    (document-identities
     :initform (make-hash-table :test #'equal)
     :accessor eglotx--document-identities)
    (document-mutation-epochs
     :initform (make-hash-table :test #'equal)
     :accessor eglotx--document-mutation-epochs)
+   (document-mutation-epoch-ring
+    :initform (make-ring eglotx-unopened-diagnostic-uri-limit)
+    :accessor eglotx--document-mutation-epoch-ring)
+   (document-mutation-floor
+    :initform 0 :accessor eglotx--document-mutation-floor)
    (document-mutation-epoch
-    :initform 0
-    :accessor eglotx--document-mutation-epoch)
+    :initform 0 :accessor eglotx--document-mutation-epoch)
    (uri-identities
-    :initform (make-hash-table :test #'equal)
-    :accessor eglotx--uri-identities)
+    :initform (make-hash-table :test #'equal) :accessor eglotx--uri-identities)
    (uri-identity-ring
     :initform (make-ring eglotx--uri-identity-limit)
     :accessor eglotx--uri-identity-ring)
-   (owners
-    :initform (make-hash-table :test #'equal)
-    :accessor eglotx--owners)
+   (owners :initform (make-hash-table :test #'equal) :accessor eglotx--owners)
    (completion-batches
     :initform (make-hash-table :test #'equal)
     :accessor eglotx--completion-batches)
    (command-owners
-    :initform (make-hash-table :test #'equal)
-    :accessor eglotx--command-owners)
+    :initform (make-hash-table :test #'equal) :accessor eglotx--command-owners)
    (command-tokens
-    :initform (make-hash-table :test #'equal)
-    :accessor eglotx--command-tokens)
-   (command-providers
-    :initform (make-hash-table :test #'equal)
-    :accessor eglotx--command-providers)
+    :initform (make-hash-table :test #'equal) :accessor eglotx--command-tokens)
    (diagnostic-tokens
     :initform (make-hash-table :test #'equal)
     :accessor eglotx--diagnostic-tokens)
@@ -847,12 +795,8 @@ cannot carry a connection-local `:id'.")
    (diagnostic-uri-nodes
     :initform (make-hash-table :test #'equal)
     :accessor eglotx--diagnostic-uri-nodes)
-   (diagnostic-uri-head
-    :initform nil
-    :accessor eglotx--diagnostic-uri-head)
-   (diagnostic-uri-tail
-    :initform nil
-    :accessor eglotx--diagnostic-uri-tail)
+   (diagnostic-uri-head :initform nil :accessor eglotx--diagnostic-uri-head)
+   (diagnostic-uri-tail :initform nil :accessor eglotx--diagnostic-uri-tail)
    (diagnostic-cursors
     :initform (make-hash-table :test #'equal)
     :accessor eglotx--diagnostic-cursors)
@@ -863,74 +807,42 @@ cannot carry a connection-local `:id'.")
     :initform (make-ring eglotx--diagnostic-cursor-limit)
     :accessor eglotx--diagnostic-cursor-ring)
    (diagnostic-provider-id
-    :initform nil
-    :accessor eglotx--diagnostic-provider-id)
-   (pending-diagnostics
-    :initform nil
-    :accessor eglotx--pending-diagnostics)
-   (orphan-owner-ring
-    :initform nil
-    :accessor eglotx--orphan-owner-ring)
+    :initform nil :accessor eglotx--diagnostic-provider-id)
+   (pending-diagnostics :initform nil :accessor eglotx--pending-diagnostics)
+   (retirement-timers :initform nil :accessor eglotx--retirement-timers)
+   (orphan-owner-ring :initform nil :accessor eglotx--orphan-owner-ring)
    (orphan-completion-ring
-    :initform nil
-    :accessor eglotx--orphan-completion-ring)
+    :initform nil :accessor eglotx--orphan-completion-ring)
    (singleton-providers
-    :initform (make-hash-table :test #'eq)
-    :accessor eglotx--singleton-providers)
-   (next-token
-    :initform 0
-    :accessor eglotx--next-token)
-   (session-id
-    :initform nil
-    :accessor eglotx--session-id)
-   (stream-diagnostics-p
-    :initform nil
-    :accessor eglotx--stream-diagnostics-p)
-   (client-capabilities
-    :initform nil
-    :accessor eglotx--client-capabilities)
-   (facade-capabilities
-    :initform nil
-    :accessor eglotx--facade-capabilities)
+    :initform (make-hash-table :test #'eq) :accessor eglotx--singleton-providers)
+   (next-token :initform 0 :accessor eglotx--next-token)
+   (session-id :initform nil :accessor eglotx--session-id)
+   (session-prefix :initform nil :accessor eglotx--session-prefix)
+   (data-token-prefix :initform nil :accessor eglotx--data-token-prefix)
+   (batch-token-prefix :initform nil :accessor eglotx--batch-token-prefix)
+   (stream-diagnostics-p :initform nil :accessor eglotx--stream-diagnostics-p)
+   (client-capabilities :initform nil :accessor eglotx--client-capabilities)
    (watch-selectors
-    :initform (make-hash-table :test #'eq)
-    :accessor eglotx--watch-selectors)
-   (watch-registration-id
-    :initform nil
-    :accessor eglotx--watch-registration-id)
+    :initform (make-hash-table :test #'eq) :accessor eglotx--watch-selectors)
+   (watch-registration-id :initform nil :accessor eglotx--watch-registration-id)
    (watch-registration-active-p
-    :initform nil
-    :accessor eglotx--watch-registration-active-p)
+    :initform nil :accessor eglotx--watch-registration-active-p)
    (watch-registration-watchers
-    :initform nil
-    :accessor eglotx--watch-registration-watchers)
+    :initform nil :accessor eglotx--watch-registration-watchers)
    (watch-rebuild-queued-p
-    :initform nil
-    :accessor eglotx--watch-rebuild-queued-p)
-   (watch-desired-state
-    :initform nil
-    :accessor eglotx--watch-desired-state)
-   (watch-rebuild-target
-    :initform nil
-    :accessor eglotx--watch-rebuild-target)
-   (watch-rebuild-warning
-    :initform nil
-    :accessor eglotx--watch-rebuild-warning)
+    :initform nil :accessor eglotx--watch-rebuild-queued-p)
+   (watch-desired-state :initform nil :accessor eglotx--watch-desired-state)
+   (watch-rebuild-target :initform nil :accessor eglotx--watch-rebuild-target)
+   (watch-rebuild-warning :initform nil :accessor eglotx--watch-rebuild-warning)
    (watch-rebuild-retry-timer
-    :initform nil
-    :accessor eglotx--watch-rebuild-retry-timer)
+    :initform nil :accessor eglotx--watch-rebuild-retry-timer)
    (watch-rebuild-retry-delay
-    :initform 0.1
-    :accessor eglotx--watch-rebuild-retry-delay)
+    :initform 0.1 :accessor eglotx--watch-rebuild-retry-delay)
    (semantic-refresh-pending-p
-    :initform nil
-    :accessor eglotx--semantic-refresh-pending-p)
-   (project-directory
-    :initform nil
-    :accessor eglotx--project-directory)
+    :initform nil :accessor eglotx--semantic-refresh-pending-p)
+   (project-directory :initform nil :accessor eglotx--project-directory)
    (language-cohort
-    :initform nil
-    :accessor eglotx--language-cohort
+    :initform nil :accessor eglotx--language-cohort
     :documentation "Stable MODE to LSP language-ID mapping for this facade."))
   :documentation
   "An Eglot facade backed by multiple language-server connections.")
@@ -1019,19 +931,22 @@ the complete contract.  The result can be used directly in
 (cl-defmethod initialize-instance :after
   ((server eglotx-server) &optional _slots)
   "Validate and start all configured backends for SERVER."
-  (setf (eglotx--session-id server)
-        (format "%x-%x" (emacs-pid) (random most-positive-fixnum))
-        (eglotx--orphan-owner-ring server)
-        (eglotx--owner-cache-create
-         :limit eglotx-orphan-owner-limit
-         :nodes (make-hash-table :test #'equal))
-        (eglotx--orphan-completion-ring server)
-        (make-ring eglotx-completion-batch-limit)
-        (eglotx--project-directory server) default-directory
-        (eglotx--state server) 'starting)
+  (let ((sid (format "%x-%x" (emacs-pid) (random most-positive-fixnum))))
+    (setf (eglotx--session-id server) sid
+          (eglotx--session-prefix server) (concat "eglotx:" sid ":")
+          (eglotx--data-token-prefix server) (concat "eglotx:" sid ":data:")
+          (eglotx--batch-token-prefix server) (concat "eglotx:" sid ":batch:")
+          (eglotx--orphan-owner-ring server)
+          (eglotx--owner-cache-create
+           :limit eglotx-orphan-owner-limit
+           :nodes (make-hash-table :test #'equal))
+          (eglotx--orphan-completion-ring server)
+          (make-ring eglotx-completion-batch-limit)
+          (eglotx--project-directory server) default-directory
+          (eglotx--state server) 'starting))
   (let (committed)
     (unwind-protect
-        (let* ((raw (or (oref server backend-specs) (oref server servers)))
+        (let* ((raw (oref server backend-specs))
                (normalized
                 (eglotx--normalize-backends raw default-directory)))
           (unless normalized
@@ -1066,8 +981,18 @@ the complete contract.  The result can be used directly in
   "Return canonical keyword form of METHOD."
   (cond
    ((keywordp method) method)
-   ((symbolp method) (intern (concat ":" (symbol-name method))))
-   ((stringp method) (intern (concat ":" method)))
+   ((symbolp method)
+    (or (gethash method eglotx--symbol-method-key-table)
+        (let ((key (intern (concat ":" (symbol-name method)))))
+          (when (< (hash-table-count eglotx--symbol-method-key-table) 2048)
+            (puthash method key eglotx--symbol-method-key-table))
+          key)))
+   ((stringp method)
+    (or (gethash method eglotx--string-method-key-table)
+        (let ((key (intern (concat ":" method))))
+          (when (< (hash-table-count eglotx--string-method-key-table) 2048)
+            (puthash method key eglotx--string-method-key-table))
+          key)))
    (t (signal 'wrong-type-argument (list '(or symbol string) method)))))
 
 (defun eglotx--normalize-only (value)
@@ -1093,21 +1018,14 @@ the complete contract.  The result can be used directly in
    (t
     (let ((seen (make-hash-table :test #'equal))
           normalized)
-      (dolist (language value normalized)
+      (dolist (language value (nreverse normalized))
         (unless (and (stringp language) (not (string-empty-p language)))
           (signal 'eglotx-configuration-error
                   '("`:languages' entries must be non-empty strings")))
         (unless (gethash language seen)
           (let ((copy (copy-sequence language)))
             (puthash copy t seen)
-            (setq normalized (nconc normalized (list copy))))))))))
-
-(defun eglotx--make-language-table (languages)
-  "Return an immutable-by-convention membership table for LANGUAGES."
-  (when languages
-    (let ((table (make-hash-table :test #'equal :size (length languages))))
-      (dolist (language languages table)
-        (puthash language t table)))))
+            (push copy normalized))))))))
 
 (defun eglotx--normalize-notification-handlers (value backend-name)
   "Compile notification handler alist VALUE for BACKEND-NAME.
@@ -1141,7 +1059,7 @@ Return nil when VALUE is nil and an equal-free method hash otherwise."
   "Validate SPECS and return active backends for PROJECT-DIRECTORY."
   (unless (and (proper-list-p specs) (>= (length specs) 2))
     (signal 'eglotx-configuration-error
-            '("`:backend-specs' or `:servers' must contain two backends")))
+            '("`:backend-specs' must contain two backends")))
   (let ((seen (make-hash-table :test #'equal))
         active)
     (cl-loop
@@ -1171,11 +1089,12 @@ Return nil when VALUE is nil and an equal-free method hash otherwise."
      (unless (and name (not (string-empty-p name)))
        (signal 'eglotx-configuration-error
                (list (format "Backend %d needs a non-empty name" order))))
-     (unless (numberp priority)
+     (unless (eglotx--finite-number-p priority)
        (signal 'eglotx-configuration-error
                (list (format "Backend %s has a non-numeric priority" name))))
      (unless (or (null request-timeout)
-                 (and (numberp request-timeout) (> request-timeout 0)))
+                 (and (eglotx--finite-number-p request-timeout)
+                      (> request-timeout 0)))
        (signal 'eglotx-configuration-error
                (list (format "Backend %s has an invalid request timeout"
                              name))))
@@ -1215,14 +1134,18 @@ Return nil when VALUE is nil and an equal-free method hash otherwise."
              :required (if (and plist (plist-member plist :required))
                            (plist-get plist :required)
                          t)
-             :predicate predicate
              :initialization-options
              (and plist (plist-get plist :initialization-options))
              :settings (and plist (plist-get plist :settings))
              :environment environment
              :only (eglotx--normalize-only (and plist (plist-get plist :only)))
              :languages languages
-             :language-table (eglotx--make-language-table languages)
+             :language-table
+             (when languages
+               (let ((table (make-hash-table :test #'equal
+                                             :size (length languages))))
+                 (dolist (language languages table)
+                   (puthash language t table))))
              :notification-handlers
              (eglotx--normalize-notification-handlers
               (and plist (plist-get plist :notification-handlers)) name)
@@ -1247,11 +1170,12 @@ Return nil when VALUE is nil and an equal-free method hash otherwise."
   "Keep the current backend stderr buffer within its configured bound."
   (when (and eglotx-backend-stderr-buffer-size
              (> (buffer-size) eglotx-backend-stderr-buffer-size))
-    (let ((inhibit-read-only t)
-          (inhibit-modification-hooks t))
-      (delete-region
-       (point-min)
-       (- (point-max) eglotx-backend-stderr-buffer-size)))))
+    (let* ((inhibit-read-only t)
+           (inhibit-modification-hooks t)
+           (target (/ eglotx-backend-stderr-buffer-size 2))
+           (cutoff (- (point-max) target)))
+      (when (> cutoff (point-min))
+        (delete-region (point-min) cutoff)))))
 
 (defun eglotx--discard-process-buffer (buffer)
   "Delete BUFFER's live process and then kill BUFFER."
@@ -1337,11 +1261,6 @@ prefix, such as `typescript' and `typescript-eslint'."
               (ignore-errors (delete-process process))
               (eglotx--discard-process-buffer (process-buffer process)))
             (eglotx--discard-process-buffer stderr-buffer)))))))
-
-(defun eglotx--backend-event-initargs ()
-  "Return disabled backend logging initargs."
-  (list :events-buffer-config
-        (list :size eglotx-backend-events-buffer-size :format 'short)))
 
 (defvar eglotx--in-deferred-work nil
   "Non-nil while draining one facade deferred-work item.")
@@ -1493,7 +1412,9 @@ this constructor without matching buffers owned by similarly named siblings."
                         (eglotx--child-active-inbound-requests child))
                        (jsonrpc-forget-pending-continuations child)
                        (eglotx--backend-stopped server backend))
-                     (eglotx--backend-event-initargs)))
+                     (list :events-buffer-config
+                           (list :size eglotx-backend-events-buffer-size
+                                 :format 'short))))
               (setf (eglotx--backend-connection backend) connection
                     (eglotx--backend-state backend) 'running
                     committed t))
@@ -1520,14 +1441,6 @@ this constructor without matching buffers owned by similarly named siblings."
   (and (memq (eglotx--backend-state backend) '(running ready))
        (let ((connection (eglotx--backend-connection backend)))
          (and connection (jsonrpc-running-p connection)))))
-
-(defun eglotx--fail-backend-request-legs (server backend message)
-  "Complete every pending SERVER request leg for BACKEND with MESSAGE."
-  (dolist (request (hash-table-values (eglotx--requests server)))
-    (when (gethash backend (eglotx--request-pending request))
-      (eglotx--record-response
-       server (eglotx--request-id request) backend nil
-       (list :code -32097 :message message)))))
 
 (defun eglotx--backend-stopped (server backend)
   "Record that BACKEND stopped and update SERVER health."
@@ -1563,10 +1476,13 @@ this constructor without matching buffers owned by similarly named siblings."
     (when (and (not (eglotx--backend-required backend))
                (eq (eglotx--backend-state backend) 'failed)
                (not (memq (eglotx--state server) '(stopping dead failed))))
-      (eglotx--fail-backend-request-legs
-       server backend
-       (format "Optional backend %s exited"
-               (eglotx--backend-name backend)))
+      (let ((msg (format "Optional backend %s exited"
+                         (eglotx--backend-name backend))))
+        (dolist (request (hash-table-values (eglotx--requests server)))
+          (when (gethash backend (eglotx--request-pending request))
+            (eglotx--record-response
+             server (eglotx--request-id request) backend nil
+             (list :code -32097 :message msg)))))
       (eglotx--enqueue-work
        server #'eglotx--cleanup-failed-backend server backend))))
 
@@ -1783,18 +1699,21 @@ warning policy."
     (eglotx--ledger-remove
      (eglotx--backend-ledger backend 'diagnostic) key)))
 
-(defun eglotx--reset-backend-diagnostic-retirement-retry (retirement)
+(defun eglotx--reset-backend-diagnostic-retirement-retry (retirement &optional server)
   "Cancel and reset RETIREMENT's interrupted-work retry state."
   (when-let* ((timer (eglotx--backend-retirement-retry-timer retirement))
               ((timerp timer)))
-    (cancel-timer timer))
+    (cancel-timer timer)
+    (when server
+      (setf (eglotx--retirement-timers server)
+            (delq timer (eglotx--retirement-timers server)))))
   (setf (eglotx--backend-retirement-retry-timer retirement) nil
         (eglotx--backend-retirement-retry-count retirement) 0))
 
 (defun eglotx--finalize-failed-backend-diagnostic-retirement
-    (retirement)
+    (retirement &optional server)
   "Release RETIREMENT's remaining backend-local diagnostic indexes."
-  (eglotx--reset-backend-diagnostic-retirement-retry retirement)
+  (eglotx--reset-backend-diagnostic-retirement-retry retirement server)
   (let ((backend (eglotx--backend-retirement-backend retirement)))
     (dolist (kind '(owner command diagnostic))
       (eglotx--ledger-clear (eglotx--backend-ledger backend kind)))
@@ -1809,6 +1728,9 @@ warning policy."
 
 (defun eglotx--backend-retirement-retry-fired (server retirement)
   "Append a delayed RETIREMENT retry to SERVER's ordinary work queue."
+  (when-let* ((timer (eglotx--backend-retirement-retry-timer retirement)))
+    (setf (eglotx--retirement-timers server)
+          (delq timer (eglotx--retirement-timers server))))
   (setf (eglotx--backend-retirement-retry-timer retirement) nil)
   (unless (memq (eglotx--state server) '(stopping dead))
     ;; A failing client dispatcher must not monopolize the urgent queue.
@@ -1832,12 +1754,14 @@ warning policy."
            (delay
             (min eglotx--retirement-retry-max-delay
                  (* eglotx--retirement-retry-base-delay
-                    (expt 2 (1- attempt))))))
-      (setf (eglotx--backend-retirement-retry-count retirement) attempt
-            (eglotx--backend-retirement-retry-timer retirement)
+                    (expt 2 (1- attempt)))))
+           (timer
             (run-at-time
              delay nil #'eglotx--backend-retirement-retry-fired
-             server retirement)))))
+             server retirement)))
+      (setf (eglotx--backend-retirement-retry-count retirement) attempt
+            (eglotx--backend-retirement-retry-timer retirement) timer)
+      (push timer (eglotx--retirement-timers server)))))
 
 (defun eglotx--warn-backend-diagnostic-retirement-error (retirement err)
   "Report RETIREMENT failure ERR at exponentially sparse retry milestones."
@@ -1982,11 +1906,11 @@ Return non-nil when the ledger is empty."
                                   (t 'remove)))
                            (setq reschedule-p t))
                        (eglotx--finalize-failed-backend-diagnostic-retirement
-                        retirement))))
+                        retirement server))))
                   ('done))
                 ;; Any completed chunk is forward progress.  A later failure gets
                 ;; a fresh short retry instead of inheriting an obsolete penalty.
-                (eglotx--reset-backend-diagnostic-retirement-retry retirement)
+                (eglotx--reset-backend-diagnostic-retirement-retry retirement server)
                 (setq completed t))
             ;; A client dispatcher can throw non-locally.  Retraction/reset
             ;; tasks are only unlinked after return, so the same idempotent
@@ -2019,7 +1943,10 @@ This runs from facade teardown, never a backend response callback."
     ;; jsonrpc.el's short, per-connection grace cannot accommodate servers
     ;; that flush final notifications asynchronously before terminating.
     (unless force
-      (let ((deadline (+ (float-time) (max 0 eglotx-shutdown-timeout))))
+      (let* ((grace (if (eglotx--finite-number-p eglotx-shutdown-timeout)
+                        (max 0 eglotx-shutdown-timeout)
+                      1.5))
+             (deadline (+ (float-time) grace)))
         (while (and (< (float-time) deadline)
                     (cl-some
                      (lambda (entry)
@@ -2137,46 +2064,35 @@ legal empty SemanticTokensOptions object as nil."
 
 (defun eglotx--backend-allows-p (backend method)
   "Return non-nil if BACKEND's explicit method filter permits METHOD."
-  (let ((only (eglotx--backend-only backend))
-        (key (eglotx--method-key method)))
+  (let ((only (eglotx--backend-only backend)))
     (or (null only)
-        (memq key eglotx--lifecycle-methods)
-        (and (listp only) (memq key only)))))
-
-(defun eglotx--document-method-p (method)
-  "Return non-nil when METHOD carries or owns one text document."
-  (let* ((key (eglotx--method-key method))
-         (name (symbol-name key)))
-    (or (string-prefix-p ":textDocument/" name)
-        (memq key
-              '(:completionItem/resolve :codeAction/resolve
-                :codeLens/resolve :documentLink/resolve
-                :inlayHint/resolve :workspaceSymbol/resolve
-                :callHierarchy/incomingCalls
-                :callHierarchy/outgoingCalls
-                :typeHierarchy/supertypes :typeHierarchy/subtypes)))))
+        (let ((key (eglotx--method-key method)))
+          (or (memq key eglotx--lifecycle-methods)
+              (and (listp only) (memq key only)))))))
 
 (defun eglotx--document-language (server method params)
   "Return the language ID for document METHOD and PARAMS on SERVER.
 Return `eglotx--unknown-document-language' when METHOD is document-scoped but
 the document has not supplied a language ID, and nil for non-document traffic."
-  (when (eglotx--document-method-p method)
-    (let* ((text-document (and (listp params)
-                               (plist-get params :textDocument)))
-           (wire-language (and (listp text-document)
-                               (plist-get text-document :languageId)))
-           (uri (and (listp params)
-                     (or (eglotx--params-uri params)
-                         (when-let* ((owner
-                                      (eglotx--owner-for-params server params)))
-                           (eglotx--owner-uri owner)))))
-           (document (and uri (eglotx--document-for-uri server uri)))
-           (language (or wire-language
-                         (and document
-                              (eglotx--document-language-id document)))))
-      (if (stringp language)
-          language
-        eglotx--unknown-document-language))))
+  (let ((key (eglotx--method-key method)))
+    (when (or (string-prefix-p ":textDocument/" (symbol-name key))
+              (memq key eglotx--owner-route-methods))
+      (let* ((text-document (and (listp params)
+                                 (plist-get params :textDocument)))
+             (wire-language (and (listp text-document)
+                                 (plist-get text-document :languageId)))
+             (uri (and (listp params)
+                       (or (eglotx--params-uri params)
+                           (when-let* ((owner
+                                        (eglotx--owner-for-params server params)))
+                             (eglotx--owner-uri owner)))))
+             (document (and uri (eglotx--document-for-uri server uri)))
+             (language (or wire-language
+                           (and document
+                                (eglotx--document-language-id document)))))
+        (if (stringp language)
+            language
+          eglotx--unknown-document-language)))))
 
 (defun eglotx--backend-accepts-params-p (server backend method params)
   "Return non-nil when BACKEND accepts METHOD PARAMS through SERVER."
@@ -2233,26 +2149,25 @@ the document has not supplied a language ID, and nil for non-document traffic."
 (defun eglotx--backend-static-selector-matches-p
     (server backend capability params)
   "Return whether BACKEND static CAPABILITY selector admits PARAMS on SERVER."
-  (let ((selector
-         (gethash capability
-                  (eglotx--backend-static-capability-selectors backend)
-                  eglotx--missing-value)))
-    (or (eq selector eglotx--missing-value)
-        (null server)
-        ;; Global refresh and workspace requests legitimately omit one URI;
-        ;; their provider contribution remains active for its selected domain.
-        (null (eglotx--params-uri params))
-        (eglotx--document-selector-matches-p server selector params))))
+  (let ((table (eglotx--backend-static-capability-selectors backend)))
+    (or (null server)
+        (zerop (hash-table-count table))
+        (let ((selector (gethash capability table eglotx--missing-value)))
+          (or (eq selector eglotx--missing-value)
+              ;; Global refresh and workspace requests legitimately omit one URI;
+              ;; their provider contribution remains active for its selected domain.
+              (null (eglotx--params-uri params))
+              (eglotx--document-selector-matches-p server selector params))))))
 
 (defun eglotx--backend-capable-p
     (backend method capability &optional server params)
   "Return non-nil when BACKEND handles METHOD through CAPABILITY.
 SERVER and PARAMS enable initialize-time document-selector filtering."
-  (let ((key (eglotx--method-key method)))
-    (or (null capability)
-      (let* ((capabilities (eglotx--backend-capabilities backend))
+  (or (null capability)
+      (let* ((key (eglotx--method-key method))
+             (capabilities (eglotx--backend-capabilities backend))
              (present (plist-member capabilities capability))
-             (value (plist-get capabilities capability)))
+             (value (cadr present)))
         (and
          present
          (not (eq value :json-false))
@@ -2263,7 +2178,7 @@ SERVER and PARAMS enable initialize-time document-selector filtering."
                 :workspace/willCreateFiles :workspace/didCreateFiles
                 :workspace/willRenameFiles :workspace/didRenameFiles
                 :workspace/willDeleteFiles :workspace/didDeleteFiles)
-            (eglotx--workspace-method-option value method))
+            (eglotx--workspace-method-option value key))
            (:textDocument/willSaveWaitUntil
             (and (listp value)
                  (not (eglotx--json-false-p
@@ -2273,54 +2188,62 @@ SERVER and PARAMS enable initialize-time document-selector filtering."
            (:textDocument/semanticTokens/full/delta
             (let ((full (and (listp value) (plist-get value :full))))
               (and (listp full)
-                   (plist-member full :delta)
-                   (not (eq (plist-get full :delta) :json-false)))))
+                   (eglotx--truthy-p (plist-get full :delta)))))
            (:textDocument/semanticTokens/range
             (eglotx--semantic-option-enabled-p value :range))
            (_
-            (if (plist-get (eglotx--policy method) :resolve)
+            (if (plist-get (gethash key eglotx--method-policy-table) :resolve)
                 (and (listp value)
                      (not (eglotx--json-false-p
                            (plist-get value :resolveProvider))))
-              t))))))))
+              t)))))))
 
-(defun eglotx--trigger-character-request-p (params)
-  "Return non-nil when PARAMS represents a trigger-character request."
-  (let ((context (and (listp params) (plist-get params :context))))
-    (and (listp context)
-         (equal (plist-get context :triggerKind) 2)
-         (stringp (plist-get context :triggerCharacter)))))
+(defun eglotx--sequence-member-p (item sequence)
+  "Return non-nil when ITEM is `equal' to an element of vector/list SEQUENCE."
+  (if (vectorp sequence)
+      (let ((len (length sequence)) (i 0) found)
+        (while (and (not found) (< i len))
+          (when (equal item (aref sequence i)) (setq found t))
+          (setq i (1+ i)))
+        found)
+    (and (listp sequence) (member item sequence) t)))
 
 (defun eglotx--backend-handles-trigger-p
     (_server backend _method capability params)
   "Return whether BACKEND on SERVER handles PARAMS for METHOD/CAPABILITY."
-  (if (not (eglotx--trigger-character-request-p params))
-      t
-    (let* ((character (plist-get (plist-get params :context)
-                                 :triggerCharacter))
-           (static (plist-get (eglotx--backend-capabilities backend)
-                              capability)))
-      (and (listp static)
-           (member character
-                   (eglotx--sequence-list
-                    (plist-get static :triggerCharacters)))))))
+  (let ((context (and (listp params) (plist-get params :context))))
+    (if (not (and (listp context)
+                  (equal (plist-get context :triggerKind) 2)
+                  (stringp (plist-get context :triggerCharacter))))
+        t
+      (let* ((character (plist-get context :triggerCharacter))
+             (static (plist-get (eglotx--backend-capabilities backend)
+                                capability)))
+        (and (listp static)
+             (or (eglotx--sequence-member-p
+                  character (plist-get static :triggerCharacters))
+                 (and (eq capability :signatureHelpProvider)
+                      (eglotx--truthy-p (plist-get context :isRetrigger))
+                      (eglotx--sequence-member-p
+                       character (plist-get static :retriggerCharacters)))))))))
 
 (defun eglotx--available-backends
     (server method &optional capability params)
   "Return SERVER backends available for METHOD, CAPABILITY, and PARAMS."
-  (cl-loop for backend in (eglotx--backends server)
-           when (and (eglotx--backend-running-p backend)
-                     (eglotx--backend-allows-p backend method)
-                     (eglotx--backend-accepts-params-p
-                      server backend method params)
-                     (eglotx--backend-capable-p
-                      backend method capability server params)
-                     (or (not (memq (eglotx--method-key method)
-                                    '(:textDocument/completion
-                                      :textDocument/signatureHelp)))
-                         (eglotx--backend-handles-trigger-p
-                          server backend method capability params)))
-           collect backend))
+  (let* ((key (eglotx--method-key method))
+         (trigger-check-p
+          (memq key '(:textDocument/completion :textDocument/signatureHelp))))
+    (cl-loop for backend in (eglotx--backends server)
+             when (and (eglotx--backend-running-p backend)
+                       (eglotx--backend-allows-p backend key)
+                       (eglotx--backend-accepts-params-p
+                        server backend key params)
+                       (eglotx--backend-capable-p
+                        backend key capability server params)
+                       (or (not trigger-check-p)
+                           (eglotx--backend-handles-trigger-p
+                            server backend key capability params)))
+             collect backend)))
 
 (defun eglotx--owner-token-in (value)
   "Find an Eglotx ownership token in JSON VALUE's request shape."
@@ -2370,8 +2293,9 @@ without their properties."
   "Return (BATCH . INDEX) encoded by TOKEN in SERVER, or nil.
 Parsing happens only on later resolve requests, never while merging a result."
   (when (and (stringp token) (<= (length token) 256))
-    (let* ((namespace (format "eglotx:%s:batch:"
-                              (eglotx--session-id server)))
+    (let* ((namespace (or (eglotx--batch-token-prefix server)
+                          (format "eglotx:%s:batch:"
+                                  (eglotx--session-id server))))
            (start (length namespace)))
       (when (string-prefix-p namespace token)
         (when-let* ((separator (string-search ":" token start))
@@ -2430,7 +2354,9 @@ Parsing happens only on later resolve requests, never while merging a result."
          (segment (eglotx--completion-segment-for-location batch index)))
     (when-let* ((segment segment)
                 (backend (eglotx--completion-segment-backend segment))
-                ((memq (eglotx--backend-state backend) '(running ready))))
+                ((memq (eglotx--backend-state backend) '(running ready)))
+                ((let ((connection (eglotx--backend-connection backend)))
+                   (or (null connection) (jsonrpc-running-p connection)))))
       (let* ((overrides (and (not shared-p)
                              (eglotx--completion-segment-data segment)))
              (override (and overrides
@@ -2547,40 +2473,44 @@ another copy of every completion item."
 (defun eglotx--session-token-p (server value)
   "Return non-nil when VALUE belongs to SERVER's private namespace."
   (and (stringp value)
-       (string-prefix-p (format "eglotx:%s:" (eglotx--session-id server))
+       (string-prefix-p (or (eglotx--session-prefix server)
+                            (format "eglotx:%s:" (eglotx--session-id server)))
                         value)))
-
-(defun eglotx--command-target (server params)
-  "Return command owner for PARAMS in SERVER, if known."
-  (when-let* ((command (plist-get params :command)))
-    (or (when-let* ((owner (gethash command (eglotx--command-owners server))))
-          (eglotx--owner-backend owner))
-        (car (gethash command (eglotx--command-providers server))))))
 
 (defun eglotx--select-request-targets (server method params policy)
   "Select SERVER targets for METHOD, PARAMS, and POLICY."
   (let* ((route (plist-get policy :route))
-         (capability (plist-get policy :capability))
+         (capability (and (not (eq route 'all)) (plist-get policy :capability)))
          (available
           (eglotx--available-backends server method capability params)))
     (pcase route
-      ('all (eglotx--available-backends server method nil params))
+      ('all available)
       ('collect available)
       ('exclusive
-       (if (not (eglotx--stateful-singleton-method-p method))
-           (and available (list (car available)))
+       (let ((skey (eglotx--method-key method)))
+         (if (not (or (memq skey eglotx--semantic-token-methods)
+                      (memq skey eglotx--notebook-sync-methods)
+                      (alist-get skey eglotx--workspace-file-operation-methods)))
+             (and available (list (car available)))
          (let* ((table (eglotx--singleton-providers server))
-                (missing 'eglotx--missing)
-                (pinned (gethash method table missing)))
+                (pinned (gethash method table eglotx--missing-value)))
            (cond
-            ((eq pinned missing)
-             (when (and available
-                        (not (alist-get
-                              (eglotx--method-key method)
-                              eglotx--workspace-file-operation-methods)))
-               (puthash method (car available) table)
-               (list (car available))))
-            ((memq pinned available) (list pinned))))))
+            ((eq pinned eglotx--missing-value)
+             (let ((sibling-owner
+                    (and (memq method eglotx--semantic-token-methods)
+                         (cl-loop for sibling in eglotx--semantic-token-methods
+                                  for owner = (gethash sibling table)
+                                  when owner return owner))))
+               (cond
+                (sibling-owner
+                 (and (memq sibling-owner available) (list sibling-owner)))
+                ((and available
+                      (not (alist-get
+                            skey
+                            eglotx--workspace-file-operation-methods)))
+                 (puthash method (car available) table)
+                 (list (car available))))))
+            ((memq pinned available) (list pinned)))))))
       ('owner
        (let* ((token (and (listp params) (eglotx--owner-token-in params)))
               (owner (and token (eglotx--owner-for-params server params)))
@@ -2590,8 +2520,9 @@ another copy of every completion item."
                (available (list (car available))))))
       ('command
        (let* ((command (and (listp params) (plist-get params :command)))
-              (backend (and command
-                            (eglotx--command-target server params))))
+              (owner (and command
+                          (gethash command (eglotx--command-owners server))))
+              (backend (and owner (eglotx--owner-backend owner))))
          (cond ((and backend (memq backend available)) (list backend))
                ((eglotx--session-token-p server command) nil)
                (available (list (car available))))))
@@ -2613,20 +2544,9 @@ another copy of every completion item."
 Pass ARGS to `jsonrpc-async-request'."
   (car (apply #'jsonrpc-async-request connection method params args)))
 
-(defun eglotx--backend-by-name (server name)
-  "Return SERVER backend named NAME in constant time, or nil."
-  (and (stringp name) (gethash name (eglotx--backend-table server))))
-
 (defun eglotx--backend-by-id (server id)
   "Return SERVER backend with internal ID in constant time, or nil."
   (and (stringp id) (gethash id (eglotx--backend-id-table server))))
-
-(defun eglotx--direct-request-timeout (backend)
-  "Return the bounded private-request timeout for BACKEND."
-  (let ((backend-timeout (eglotx--backend-request-timeout backend)))
-    (if backend-timeout
-        (min eglotx-cross-backend-request-timeout backend-timeout)
-      eglotx-cross-backend-request-timeout)))
 
 (defun eglotx--invoke-direct-callback
     (server source function payload &optional context)
@@ -2645,13 +2565,10 @@ CONTEXT describes the adapter operation in diagnostics."
                 (error-message-string err))
         :error)))))
 
-(defun eglotx--cancel-direct-child (request)
-  "Cancel REQUEST on its target connection when it has been dispatched."
-  (when-let* ((child-id (eglotx--direct-request-child-id request))
-              (target (eglotx--direct-request-target request))
-              (connection (eglotx--backend-connection target))
-              ((jsonrpc-running-p connection)))
-    (eglotx--remove-child-continuation connection child-id)
+(defun eglotx--cancel-connection-request (connection child-id)
+  "Cancel CHILD-ID on running CONNECTION."
+  (when (and child-id connection (jsonrpc-running-p connection))
+    (jsonrpc--remove connection child-id)
     (ignore-errors
       (jsonrpc-notify connection :$/cancelRequest (list :id child-id)))))
 
@@ -2669,7 +2586,10 @@ callback at the front of the bounded work queue."
     ;; harmless no-op after the first finalizer.
     (remhash token (eglotx--direct-requests server))
     (when cancel-child-p
-      (eglotx--cancel-direct-child request))
+      (when-let* ((target (eglotx--direct-request-target request)))
+        (eglotx--cancel-connection-request
+         (eglotx--backend-connection target)
+         (eglotx--direct-request-child-id request))))
     (when (memq outcome '(success error))
       (let ((enqueue (if urgent-p
                          #'eglotx--enqueue-urgent-work
@@ -2688,12 +2608,6 @@ callback at the front of the bounded work queue."
                  (eglotx--backend-name
                   (eglotx--direct-request-target request))))))
     t))
-
-(defun eglotx--direct-request-timeout-fired (server token)
-  "Cancel and fail SERVER private request TOKEN after its deadline."
-  (eglotx--finalize-direct-request
-   server token 'error
-   (list :code -32002 :message "Cross-backend request timed out") t))
 
 (defun eglotx--reject-direct-request (server source error-function error-data)
   "Report ERROR-DATA for a private request rejected before dispatch."
@@ -2715,7 +2629,8 @@ configured notification handler.
 An unavailable target, disallowed method, or exhausted in-flight budget
 returns nil and defers ERROR-FUNCTION.  An inactive source or stopping facade
 returns nil without invoking either callback."
-  (let* ((target (eglotx--backend-by-name server target-name))
+  (let* ((target (and (stringp target-name)
+                      (gethash target-name (eglotx--backend-table server))))
          (key (eglotx--method-key method))
          (pending (eglotx--direct-requests server)))
     (cond
@@ -2755,7 +2670,10 @@ returns nil without invoking either callback."
             (let ((child-id
                    (eglotx--async-request
                     (eglotx--backend-connection target) key params
-                    :timeout (eglotx--direct-request-timeout target)
+                    :timeout
+                    (if-let* ((bt (eglotx--backend-request-timeout target)))
+                        (min eglotx-cross-backend-request-timeout bt)
+                      eglotx-cross-backend-request-timeout)
                     :success-fn
                     (lambda (result)
                       (eglotx--finalize-direct-request
@@ -2766,7 +2684,11 @@ returns nil without invoking either callback."
                        server token 'error error-data))
                     :timeout-fn
                     (lambda ()
-                      (eglotx--direct-request-timeout-fired server token)))))
+                      (eglotx--finalize-direct-request
+                       server token 'error
+                       (list :code -32002
+                             :message "Cross-backend request timed out")
+                       t)))))
               (setf (eglotx--direct-request-child-id request) child-id)
               child-id)
           (error
@@ -2774,12 +2696,6 @@ returns nil without invoking either callback."
             server token 'error
             (list :code -32603 :message (error-message-string err)))
            nil)))))))
-
-(defun eglotx--cancel-all-direct-requests (server)
-  "Cancel and release every private request owned by SERVER."
-  (dolist (request (hash-table-values (eglotx--direct-requests server)))
-    (eglotx--finalize-direct-request
-     server (eglotx--direct-request-token request) 'cancel nil t)))
 
 (defun eglotx--backend-stopped-direct-requests (server backend)
   "Release private SERVER requests whose SOURCE or target is BACKEND."
@@ -2842,7 +2758,12 @@ returns nil without invoking either callback."
         (cond
          ((eq key :shutdown)
           (eglotx--deliver-result server id nil))
-         ((and (plist-get policy :resolve) owner)
+         ((and (plist-get policy :resolve)
+               owner
+               (let* ((owner-backend (eglotx--owner-backend owner))
+                      (conn (eglotx--backend-connection owner-backend)))
+                 (and (memq (eglotx--backend-state owner-backend) '(running ready))
+                      (or (null conn) (jsonrpc-running-p conn)))))
           ;; The facade can advertise resolve when only some aggregated
           ;; providers support it.  Items owned by a non-resolving provider
           ;; are completed by the facade without a child round trip.  Promote
@@ -2895,7 +2816,8 @@ returns nil without invoking either callback."
                 (run-with-timer timeout nil #'eglotx--request-deadline
                                 server id)))
         (dolist (backend targets)
-          (unless (eglotx--request-completed request)
+          (unless (or (eglotx--request-completed request)
+                      (zerop (hash-table-count pending)))
             (condition-case err
                 (let* ((connection (eglotx--backend-connection backend))
                      (child-params
@@ -2966,14 +2888,6 @@ releasing work-done tokens before queued begin/end notifications run."
            server (eglotx--request-id request)
            (eglotx--request-symbol-validation-token request)))
 
-(defun eglotx--abort-required-initialize-legs (_server request failed-backend)
-  "Cancel REQUEST legs after required FAILED-BACKEND initialization failed."
-  (dolist (backend (eglotx--request-targets request))
-    (when (and (not (eq backend failed-backend))
-               (gethash backend (eglotx--request-pending request)))
-      (eglotx--cancel-child-leg request backend)
-      (remhash backend (eglotx--request-pending request)))))
-
 (defun eglotx--record-response (server id backend success-p payload)
   "Record BACKEND response PAYLOAD for facade request ID on SERVER."
   (when-let* ((request (gethash id (eglotx--requests server)))
@@ -3033,24 +2947,20 @@ releasing work-done tokens before queued begin/end notifications run."
                   (eq (eglotx--request-method request) :initialize)
                   (eglotx--backend-required backend))))
         (when required-initialize-failure-p
-          (eglotx--abort-required-initialize-legs server request backend))
+          (dolist (other (eglotx--request-targets request))
+            (when (and (not (eq other backend))
+                       (gethash other (eglotx--request-pending request)))
+              (eglotx--cancel-child-leg request other)
+              (remhash other (eglotx--request-pending request)))))
         (when (eglotx--request-ready-p request)
           (eglotx--finish-ready-request
            server request required-initialize-failure-p))))))
 
-(defun eglotx--remove-child-continuation (connection child-id)
-  "Forget CHILD-ID and its timer on CONNECTION."
-  (jsonrpc--remove connection child-id))
-
 (defun eglotx--cancel-child-leg (request backend)
   "Cancel REQUEST's child leg for BACKEND."
-  (when-let* ((child-id (alist-get backend (eglotx--request-child-ids request)
-                                  nil nil #'eq))
-              (connection (eglotx--backend-connection backend))
-              ((jsonrpc-running-p connection)))
-    (eglotx--remove-child-continuation connection child-id)
-    (ignore-errors
-      (jsonrpc-notify connection :$/cancelRequest (list :id child-id)))))
+  (eglotx--cancel-connection-request
+   (eglotx--backend-connection backend)
+   (alist-get backend (eglotx--request-child-ids request) nil nil #'eq)))
 
 (defun eglotx--cancel-request (server id &optional reply-to-parent-p)
   "Cancel facade request ID on SERVER and all of its child legs."
@@ -3099,20 +3009,10 @@ releasing work-done tokens before queued begin/end notifications run."
   "Return REQUEST outcomes whose success flag is SUCCESS-P, in target order."
   (cl-loop for backend in (eglotx--request-targets request)
            for probe = (gethash backend (eglotx--request-results request)
-                                'eglotx--missing)
-           unless (eq probe 'eglotx--missing)
+                                eglotx--missing-value)
+           unless (eq probe eglotx--missing-value)
            when (eq (car probe) success-p)
            collect (cons backend (cdr probe))))
-
-(defun eglotx--required-initialize-error (request)
-  "Return a required backend initialization error from REQUEST."
-  (when (eq (eglotx--request-method request) :initialize)
-    (cl-loop for backend in (eglotx--request-targets request)
-             for probe = (gethash backend (eglotx--request-results request))
-             when (and probe
-                       (not (car probe))
-                       (eglotx--backend-required backend))
-             return (cdr probe))))
 
 (defun eglotx--validate-symbol-response (server id backend token)
   "Validate one chunk of BACKEND's symbol response to SERVER request ID.
@@ -3164,7 +3064,12 @@ TIMED-OUT-P means the facade deadline fired with pending legs."
       (cancel-timer timer))
     (eglotx--release-request-progress server request)
     (unless (eglotx--request-cancelled request)
-      (let ((required-error (eglotx--required-initialize-error request))
+      (let ((required-error
+             (when (eq (eglotx--request-method request) :initialize)
+               (cl-loop for b in (eglotx--request-targets request)
+                        for p = (gethash b (eglotx--request-results request))
+                        when (and p (not (car p)) (eglotx--backend-required b))
+                        return (cdr p))))
             (successes (eglotx--request-outcomes request t))
             (errors (eglotx--request-outcomes request nil)))
         (when (eq (eglotx--request-method request) :initialize)
@@ -3239,8 +3144,8 @@ TIMED-OUT-P means the facade deadline fired with pending legs."
     (unwind-protect
         (when (and (not (eq (eglotx--state server) 'dead))
                    (process-live-p (jsonrpc--process server))
-                   (eglotx--parent-continuation-live-p
-                    server (plist-get message :id)))
+                   (assq (plist-get message :id)
+                         (jsonrpc--continuations server)))
           (jsonrpc-connection-receive server message))
       ;; A required initialization failure must reach the parent continuation
       ;; before its successful siblings are torn down.
@@ -3255,10 +3160,6 @@ When SHUTDOWN-P is non-nil, close SERVER after attempting the delivery."
     (run-at-time 0 nil #'eglotx--deliver-message-now
                  server message shutdown-p)))
 
-(defun eglotx--parent-continuation-live-p (server id)
-  "Return non-nil when SERVER still awaits facade response ID."
-  (and (assq id (jsonrpc--continuations server)) t))
-
 (defun eglotx--deliver-result (server id result)
   "Deliver RESULT for facade request ID on SERVER."
   (eglotx--deliver-message server
@@ -3271,13 +3172,9 @@ When SHUTDOWN-P is non-nil, close SERVER after attempting the delivery."
                            (eglotx--delivery-message id :error error)
                            shutdown-p))
 
-(defun eglotx--events-config (connection)
-  "Return CONNECTION's event configuration."
-  (slot-value connection '-events-buffer-config))
-
 (defun eglotx--log-facade-send (server args kind)
   "Log SERVER facade metadata for outbound ARGS of KIND without serialization."
-  (when-let* ((config (eglotx--events-config server)))
+  (when-let* ((config (slot-value server '-events-buffer-config)))
     (let ((size (plist-get config :size)))
       (when (or (null size) (> size 0))
         (jsonrpc--event server 'client :kind kind :message args
@@ -3308,8 +3205,9 @@ as part of the JSON-RPC connection method interface."
                        "Unexpected facade reply with no backend request owner"
                        :warning))
      ((eq kind 'request)
-      (when eglotx--capturing-sync-request
-        (setq eglotx--captured-sync-request-id id))
+      (when (eq eglotx--capturing-sync-request server)
+        (setq eglotx--captured-sync-request-id id
+              eglotx--capturing-sync-request nil))
       (eglotx--dispatch-request server id method (plist-get args :params)
                                 (plist-member args :params)))
      ((eq kind 'notification)
@@ -3324,64 +3222,92 @@ as part of the JSON-RPC connection method interface."
 (cl-defmethod jsonrpc-shutdown ((server eglotx-server) &optional cleanup)
   "Shut down SERVER, its pending requests, and every backend.
 Pass CLEANUP through to each backend and the superclass implementation."
-  (if (eq (eglotx--state server) 'dead)
+  (let ((state (eglotx--state server)))
+    (cond
+     ((eq state 'stopping) nil)
+     ((eq state 'dead)
       ;; Permit a second shutdown to escalate a prior graceful close into
       ;; buffer cleanup.  jsonrpc.el guards dead child connections itself, so
       ;; explicitly release their transport buffers here.
       (when cleanup
         (dolist (backend (eglotx--backends server))
           (when-let* ((connection (eglotx--backend-connection backend)))
-            (eglotx--cleanup-child-buffers connection))))
-    (let ((force (eq (eglotx--state server) 'failed)))
-      (setf (eglotx--state server) 'stopping)
-      (when-let* ((timer (eglotx--work-timer server))
-                  ((timerp timer)))
-        (cancel-timer timer))
-      (setf (eglotx--work-head server) nil
-            (eglotx--work-tail server) nil
-            (eglotx--work-timer server) nil
-            (eglotx--pending-diagnostics server) nil
-            (eglotx--semantic-refresh-pending-p server) nil
-            (eglotx--facade-capabilities server) nil)
-      (ignore-errors (eglotx--remove-file-watches server))
-      (mapc (lambda (request)
-              (eglotx--cancel-request server (eglotx--request-id request)))
-            (hash-table-values (eglotx--requests server)))
-      (eglotx--cancel-all-direct-requests server)
-      ;; A required-child crash is already an unrecoverable protocol failure;
-      ;; terminate siblings before jsonrpc.el's grace-period wait.
-      (eglotx--close-backends server cleanup force)
-      (maphash (lambda (_uri document)
-                 (eglotx--forget-document-tokens server document))
-               (eglotx--documents server))
-      (clrhash (eglotx--documents server))
-      (clrhash (eglotx--document-identities server))
-      (clrhash (eglotx--document-mutation-epochs server))
-      (clrhash (eglotx--uri-identities server))
-      (clrhash (eglotx--owners server))
-      (clrhash (eglotx--completion-batches server))
-      (clrhash (eglotx--command-owners server))
-      (clrhash (eglotx--command-tokens server))
-      (clrhash (eglotx--diagnostic-tokens server))
-      (clrhash (eglotx--diagnostic-snapshots server))
-      (clrhash (eglotx--diagnostic-version-watermarks server))
-      (clrhash (eglotx--diagnostic-uri-nodes server))
-      (clrhash (eglotx--diagnostic-cursors server))
-      (clrhash (eglotx--diagnostic-cursor-subjects server))
-      (dolist (backend (eglotx--backends server))
-        (clrhash (eglotx--backend-registration-methods backend))
-        (dolist (kind '(owner command diagnostic))
-          (eglotx--ledger-clear (eglotx--backend-ledger backend kind))))
-      (clrhash (eglotx--backend-id-table server))
-      (setf (eglotx--diagnostic-uri-head server) nil
-            (eglotx--diagnostic-uri-tail server) nil
-            (eglotx--state server) 'dead)
-      ;; The facade has no peer process that can close this inert transport.
-      ;; End it explicitly so jsonrpc.el observes its sentinel instead of
-      ;; waiting for the normal process-shutdown grace period and warning.
-      (when-let* ((process (jsonrpc--process server))
-                  ((process-live-p process)))
-        (delete-process process))))
+            (eglotx--cleanup-child-buffers connection)))))
+     (t
+      (let ((force (eq state 'failed))
+            (inhibit-quit t))
+        (setf (eglotx--state server) 'stopping)
+        (unwind-protect
+            (progn
+              (when-let* ((timer (eglotx--work-timer server))
+                          ((timerp timer)))
+                (cancel-timer timer))
+              (dolist (timer (eglotx--retirement-timers server))
+                (when (timerp timer)
+                  (cancel-timer timer)))
+              (setf (eglotx--retirement-timers server) nil
+                    (eglotx--work-head server) nil
+                    (eglotx--work-tail server) nil
+                    (eglotx--work-timer server) nil
+                    (eglotx--pending-diagnostics server) nil
+                    (eglotx--semantic-refresh-pending-p server) nil)
+              (ignore-errors (eglotx--remove-file-watches server))
+              (mapc (lambda (request)
+                      (eglotx--cancel-request server (eglotx--request-id request)))
+                    (hash-table-values (eglotx--requests server)))
+              (dolist (req (hash-table-values (eglotx--direct-requests server)))
+                (eglotx--finalize-direct-request
+                 server (eglotx--direct-request-token req) 'cancel nil t))
+              ;; A required-child crash is already an unrecoverable protocol failure;
+              ;; terminate siblings before jsonrpc.el's grace-period wait.
+              (eglotx--close-backends server cleanup force)
+              (maphash (lambda (_uri document)
+                         (eglotx--forget-document-tokens server document))
+                       (eglotx--documents server))
+              (dolist (table (list (eglotx--documents server)
+                                   (eglotx--document-identities server)
+                                   (eglotx--document-mutation-epochs server)
+                                   (eglotx--uri-identities server)
+                                   (eglotx--owners server)
+                                   (eglotx--completion-batches server)
+                                   (eglotx--command-owners server)
+                                   (eglotx--command-tokens server)
+                                   (eglotx--diagnostic-tokens server)
+                                   (eglotx--diagnostic-snapshots server)
+                                   (eglotx--diagnostic-version-watermarks server)
+                                   (eglotx--diagnostic-uri-nodes server)
+                                   (eglotx--diagnostic-cursors server)
+                                   (eglotx--diagnostic-cursor-subjects server)
+                                   (eglotx--singleton-providers server)
+                                   (eglotx--backend-id-table server)))
+                (clrhash table))
+              (eglotx--owner-cache-clear (eglotx--orphan-owner-ring server))
+              (setf (eglotx--orphan-completion-ring server) nil
+                    (eglotx--diagnostic-cursor-ring server)
+                    (make-ring eglotx--diagnostic-cursor-limit)
+                    (eglotx--uri-identity-ring server)
+                    (make-ring eglotx--uri-identity-limit)
+                    (eglotx--document-mutation-epoch-ring server)
+                    (make-ring eglotx-unopened-diagnostic-uri-limit)
+                    (eglotx--document-mutation-floor server) 0)
+              (dolist (backend (eglotx--backends server))
+                (dolist (table (list (eglotx--backend-registration-methods backend)
+                                     (eglotx--backend-static-capability-selectors backend)
+                                     (eglotx--backend-progress-forward backend)
+                                     (eglotx--backend-progress-reverse backend)
+                                     (eglotx--backend-progress-active backend)))
+                  (clrhash table))
+                (dolist (kind '(owner command diagnostic))
+                  (eglotx--ledger-clear (eglotx--backend-ledger backend kind))))
+              (setf (eglotx--diagnostic-uri-head server) nil
+                    (eglotx--diagnostic-uri-tail server) nil))
+          (setf (eglotx--state server) 'dead)
+          ;; The facade has no peer process that can close this inert transport.
+          ;; End it explicitly so jsonrpc.el observes its sentinel instead of
+          ;; waiting for the normal process-shutdown grace period and warning.
+          (when-let* ((process (jsonrpc--process server))
+                      ((process-live-p process)))
+            (delete-process process)))))))
   (unwind-protect
       (cl-call-next-method)
     ;; jsonrpc.el's CLEANUP contract releases transport and stderr buffers,
@@ -3395,21 +3321,43 @@ Pass CLEANUP through to each backend and the superclass implementation."
 
 (defun eglotx--plist-delete (plist property)
   "Return a shallow copy of PLIST without PROPERTY."
-  (let (result)
-    (while plist
-      (let ((key (pop plist))
-            (value (pop plist)))
-        (unless (eq key property)
-          (setq result (nconc result (list key value))))))
-    result))
+  (if (not (plist-member plist property))
+      plist
+    (let (result)
+      (while plist
+        (let ((key (pop plist))
+              (value (pop plist)))
+          (unless (eq key property)
+            (push key result)
+            (push value result))))
+      (nreverse result))))
 
 (defun eglotx--json-object-p (value)
   "Return non-nil when VALUE looks like a keyword-keyed JSON object."
-  (and (consp value)
-       (proper-list-p value)
-       (cl-evenp (length value))
-       (cl-loop for (key _value) on value by #'cddr
-                always (keywordp key))))
+  (let ((len (and (consp value) (proper-list-p value))))
+    (and len
+         (zerop (logand len 1))
+         (let ((tail value)
+               (ok t))
+           (while (and ok tail)
+             (setq ok (keywordp (car tail))
+                   tail (cddr tail)))
+           ok))))
+
+(defun eglotx--map-sequence (fn seq)
+  "Map FN over SEQ, preserving vector vs non-object list shape."
+  (cond
+   ((vectorp seq)
+    (let* ((len (length seq))
+           (out (make-vector len nil))
+           (idx 0))
+      (while (< idx len)
+        (aset out idx (funcall fn (aref seq idx)))
+        (setq idx (1+ idx)))
+      out))
+   ((and (listp seq) (not (eglotx--json-object-p seq)))
+    (mapcar fn seq))
+   (t seq)))
 
 (defun eglotx--json-empty-object-p (value)
   "Return non-nil when VALUE is an explicitly represented empty JSON object."
@@ -3533,50 +3481,74 @@ semantics."
 Return nil for malformed percent encoding.  Literal non-ASCII characters are
 encoded as UTF-8, while percent-encoded unreserved bytes become their literal
 form so equivalent URI spellings share an identity."
-  (let ((index 0) pieces valid)
-    (setq valid t)
-    (while (and valid (< index (length path)))
-      (let ((character (aref path index)))
-        (cond
-         ((eq character ?%)
-          (if (and (< (+ index 2) (length path))
-                   (string-match-p
-                    "\\`[[:xdigit:]][[:xdigit:]]\\'"
-                    (substring path (1+ index) (+ index 3))))
-              (let ((byte
-                     (string-to-number
-                      (substring path (1+ index) (+ index 3)) 16)))
-                (push (if (eglotx--uri-unreserved-byte-p byte)
-                          (char-to-string byte)
-                        (eglotx--percent-encoded-byte byte))
-                      pieces)
-                (cl-incf index 3))
-            (setq valid nil)))
-         ((and (< character 256)
-               (aref eglotx--uri-path-allowed-chars character))
-          (push (char-to-string character) pieces)
-          (cl-incf index))
-         (t
-          (let ((bytes
-                 (encode-coding-string
-                  (char-to-string character) 'utf-8 t)))
-            (dotimes (byte-index (length bytes))
-              (push (eglotx--percent-encoded-byte
-                     (aref bytes byte-index))
-                    pieces)))
-          (cl-incf index)))))
-    (when valid
-      (let ((encoded (apply #'concat (nreverse pieces))))
-        ;; LSP explicitly permits an encoded Windows drive colon.  Decode only
-        ;; this syntactic colon; every other percent-encoded reserved byte
-        ;; remains distinct from its literal form.
-        (when (string-match
-               "\\`/[[:alpha:]]\\(%3A\\)\\(?:/\\|\\'\\)" encoded)
-          (setq encoded
-                (concat (substring encoded 0 (match-beginning 1))
-                        ":"
-                        (substring encoded (match-end 1)))))
-        encoded))))
+  (let ((len (length path))
+        (allowed eglotx--uri-path-allowed-chars)
+        (index 0)
+        (plain-p t))
+    (while (and plain-p (< index len))
+      (let ((ch (aref path index)))
+        (if (and (< ch 256) (aref allowed ch))
+            (cl-incf index)
+          (setq plain-p nil))))
+    (if plain-p
+        path
+      (let ((index 0) pieces (valid t))
+        (while (and valid (< index len))
+          (let ((character (aref path index)))
+            (cond
+             ((eq character ?%)
+              (if (< (+ index 2) len)
+                  (let ((h1 (aref path (1+ index)))
+                        (h2 (aref path (+ index 2))))
+                    (if (and (or (and (>= h1 ?0) (<= h1 ?9))
+                                 (and (>= h1 ?A) (<= h1 ?F))
+                                 (and (>= h1 ?a) (<= h1 ?f)))
+                             (or (and (>= h2 ?0) (<= h2 ?9))
+                                 (and (>= h2 ?A) (<= h2 ?F))
+                                 (and (>= h2 ?a) (<= h2 ?f))))
+                        (let ((byte
+                               (+ (* 16 (cond ((<= h1 ?9) (- h1 ?0))
+                                              ((<= h1 ?F) (+ 10 (- h1 ?A)))
+                                              (t (+ 10 (- h1 ?a)))))
+                                  (cond ((<= h2 ?9) (- h2 ?0))
+                                        ((<= h2 ?F) (+ 10 (- h2 ?A)))
+                                        (t (+ 10 (- h2 ?a)))))))
+                          (push (if (eglotx--uri-unreserved-byte-p byte)
+                                    (char-to-string byte)
+                                  (eglotx--percent-encoded-byte byte))
+                                pieces)
+                          (cl-incf index 3))
+                      (setq valid nil)))
+                (setq valid nil)))
+             ((and (< character 256) (aref allowed character))
+              (let ((start index))
+                (cl-incf index)
+                (while (and (< index len)
+                            (let ((c (aref path index)))
+                              (and (< c 256) (aref allowed c))))
+                  (cl-incf index))
+                (push (substring path start index) pieces)))
+             (t
+              (let ((bytes
+                     (encode-coding-string
+                      (char-to-string character) 'utf-8 t)))
+                (dotimes (byte-index (length bytes))
+                  (push (eglotx--percent-encoded-byte
+                         (aref bytes byte-index))
+                        pieces)))
+              (cl-incf index)))))
+        (when valid
+          (let ((encoded (apply #'concat (nreverse pieces))))
+            ;; LSP explicitly permits an encoded Windows drive colon.  Decode only
+            ;; this syntactic colon; every other percent-encoded reserved byte
+            ;; remains distinct from its literal form.
+            (when (string-match
+                   "\\`/[[:alpha:]]\\(%3A\\)\\(?:/\\|\\'\\)" encoded)
+              (setq encoded
+                    (concat (substring encoded 0 (match-beginning 1))
+                            ":"
+                            (substring encoded (match-end 1)))))
+            encoded))))))
 
 (defun eglotx--canonical-file-uri (uri)
   "Return a safe lexical canonical form for file URI, or URI unchanged."
@@ -3609,7 +3581,7 @@ form so equivalent URI spellings share an identity."
           cached
         (let* ((canonical
                 (if (and (stringp uri)
-                         (string-prefix-p "file:" (downcase uri)))
+                         (string-prefix-p "file:" uri t))
                     (eglotx--canonical-file-uri uri)
                   uri))
                (ring (eglotx--uri-identity-ring server)))
@@ -3758,6 +3730,8 @@ URI and the open document identity must still match."
           (eglotx--diagnostic-cursor-value server previous backend uri)))
     (if (not child-cursor)
         (eglotx--plist-delete copy :previousResultId)
+      (when (eq copy params)
+        (setq copy (copy-sequence params)))
       (setq copy
             (plist-put
              copy :previousResultId
@@ -3781,8 +3755,10 @@ project its backend snapshots as one standard aggregate instead."
 
 (defun eglotx--new-token (server kind)
   "Return a new opaque ownership token for KIND in SERVER."
-  (format "eglotx:%s:%s:%d"
-          (eglotx--session-id server) kind
+  (format "%s%s:%d"
+          (or (eglotx--session-prefix server)
+              (concat "eglotx:" (eglotx--session-id server) ":"))
+          kind
           (cl-incf (eglotx--next-token server))))
 
 (defun eglotx--completion-batch-backends (batch)
@@ -3791,8 +3767,8 @@ project its backend snapshots as one standard aggregate instead."
     (dolist (segment (eglotx--completion-batch-segments batch))
       (when-let* ((backend (eglotx--completion-segment-backend segment))
                   ((not (memq backend backends))))
-        (setq backends (nconc backends (list backend)))))
-    backends))
+        (push backend backends)))
+    (nreverse backends)))
 
 (defun eglotx--forget-completion-batch (server prefix)
   "Release compact completion ownership under PREFIX from SERVER."
@@ -3807,26 +3783,18 @@ project its backend snapshots as one standard aggregate instead."
        (eglotx--backend-ledger backend 'owner) prefix))
     batch))
 
-(defun eglotx--forget-completion-ring (server ring)
-  "Release every completion batch named by RING from SERVER."
-  (while (not (ring-empty-p ring))
-    (eglotx--forget-completion-batch server (ring-remove ring))))
-
-(defun eglotx--completion-ring-for-uri (server uri)
-  "Return SERVER's bounded whole-response completion ring for URI."
-  (if-let* ((document (eglotx--document-for-uri server uri)))
-      (or (eglotx--document-completion-ring document)
-          (setf (eglotx--document-completion-ring document)
-                (make-ring eglotx-completion-batch-limit)))
-    (or (eglotx--orphan-completion-ring server)
-        (setf (eglotx--orphan-completion-ring server)
-              (make-ring eglotx-completion-batch-limit)))))
-
 (defun eglotx--remember-completion-batch (server batch)
   "Retain whole completion BATCH atomically in SERVER."
   (let* ((prefix (eglotx--completion-batch-prefix batch))
-         (ring (eglotx--completion-ring-for-uri
-                server (eglotx--completion-batch-uri batch))))
+         (uri (eglotx--completion-batch-uri batch))
+         (document (eglotx--document-for-uri server uri))
+         (ring (if document
+                   (or (eglotx--document-completion-ring document)
+                       (setf (eglotx--document-completion-ring document)
+                             (make-ring eglotx-completion-batch-limit)))
+                 (or (eglotx--orphan-completion-ring server)
+                     (setf (eglotx--orphan-completion-ring server)
+                           (make-ring eglotx-completion-batch-limit))))))
     (when (= (ring-length ring) (ring-size ring))
       (eglotx--forget-completion-batch server (ring-remove ring)))
     (setf (eglotx--completion-batch-ring batch) ring)
@@ -3902,20 +3870,11 @@ Return the former owner, or nil when TOKEN was already absent."
 
 (defun eglotx--owner-cache-remove (cache token)
   "Unlink TOKEN from exact owner CACHE in O(1)."
-  (when-let* ((node (gethash token (eglotx--owner-cache-nodes cache))))
-    (let ((previous (eglotx--owner-cache-node-previous node))
-          (next (eglotx--owner-cache-node-next node)))
-      (if previous
-          (setf (eglotx--owner-cache-node-next previous) next)
-        (setf (eglotx--owner-cache-head cache) next))
-      (if next
-          (setf (eglotx--owner-cache-node-previous next) previous)
-        (setf (eglotx--owner-cache-tail cache) previous))
-      (setf (eglotx--owner-cache-node-previous node) nil
-            (eglotx--owner-cache-node-next node) nil)
-      (remhash token (eglotx--owner-cache-nodes cache))
-      (cl-decf (eglotx--owner-cache-count cache))
-      t)))
+  (when-let* ((node (gethash token (eglotx--dll-nodes cache))))
+    (eglotx--dll-unlink cache node)
+    (remhash token (eglotx--dll-nodes cache))
+    (cl-decf (eglotx--owner-cache-count cache))
+    t))
 
 (defun eglotx--owner-cache-insert (server cache token)
   "Remember TOKEN as newest in CACHE, evicting its exact oldest owner."
@@ -3923,31 +3882,16 @@ Return the former owner, or nil when TOKEN was already absent."
   (when (and (eglotx--owner-cache-limit cache)
              (>= (eglotx--owner-cache-count cache)
                  (eglotx--owner-cache-limit cache)))
-    (let ((evicted
-           (eglotx--owner-cache-node-token
-            (eglotx--owner-cache-tail cache))))
+    (let ((evicted (eglotx--owner-cache-node-token (eglotx--dll-tail cache))))
       (eglotx--owner-cache-remove cache evicted)
       (eglotx--forget-owner-token server evicted)))
-  (let* ((head (eglotx--owner-cache-head cache))
-         (node (eglotx--owner-cache-node-create :token token :next head)))
-    (when head
-      (setf (eglotx--owner-cache-node-previous head) node))
-    (setf (eglotx--owner-cache-head cache) node)
-    (unless (eglotx--owner-cache-tail cache)
-      (setf (eglotx--owner-cache-tail cache) node))
-    (puthash token node (eglotx--owner-cache-nodes cache))
+  (let ((node (eglotx--owner-cache-node-create :token token)))
+    (eglotx--dll-push-front cache node)
+    (puthash token node (eglotx--dll-nodes cache))
     (cl-incf (eglotx--owner-cache-count cache))
     (when-let* ((owner (gethash token (eglotx--owners server))))
       (setf (eglotx--owner-container owner) cache)))
   token)
-
-(defun eglotx--owner-cache-tokens (cache)
-  "Return CACHE tokens from newest to oldest."
-  (let ((node (eglotx--owner-cache-head cache)) tokens)
-    (while node
-      (push (eglotx--owner-cache-node-token node) tokens)
-      (setq node (eglotx--owner-cache-node-next node)))
-    (nreverse tokens)))
 
 (defun eglotx--document-token-cache (document)
   "Return DOCUMENT's exact, unbounded diagnostic owner cache."
@@ -3981,17 +3925,24 @@ PRESERVED is an optional token set retained across a document mutation."
         (unless (and preserved (gethash token preserved))
           (eglotx--forget-owner-token server token))
         (setq node next))))
-  (dolist (token
-           (eglotx--owner-cache-tokens
-            (eglotx--document-owner-ring document)))
-    (eglotx--forget-owner-token server token))
+  (let ((node (and (eglotx--document-owner-ring document)
+                   (eglotx--dll-head (eglotx--document-owner-ring document))))
+        tokens)
+    (while node
+      (push (eglotx--owner-cache-node-token node) tokens)
+      (setq node (eglotx--dll-node-next node)))
+    (dolist (token (nreverse tokens))
+      (eglotx--forget-owner-token server token)))
   (when-let* ((ring (eglotx--document-completion-ring document)))
-    (eglotx--forget-completion-ring server ring))
-  (setf (eglotx--document-owner-ring document)
-        (eglotx--owner-cache-create
-         :limit eglotx-document-owner-limit
-         :nodes (make-hash-table :test #'equal))
-        (eglotx--document-completion-ring document)
+    (while (not (ring-empty-p ring))
+      (eglotx--forget-completion-batch server (ring-remove ring))))
+  (if-let* ((owner-ring (eglotx--document-owner-ring document)))
+      (eglotx--owner-cache-clear owner-ring)
+    (setf (eglotx--document-owner-ring document)
+          (eglotx--owner-cache-create
+           :limit eglotx-document-owner-limit
+           :nodes (make-hash-table :test #'equal))))
+  (setf (eglotx--document-completion-ring document)
         (make-ring eglotx-completion-batch-limit)))
 
 (defun eglotx--command-token (server backend command)
@@ -4009,8 +3960,8 @@ PRESERVED is an optional token set retained across a document mutation."
         :backend backend :kind 'command :command command)))
     token))
 
-(defun eglotx--tag-command-object (server backend object uri)
-  "Namespace command in OBJECT for BACKEND within SERVER and associate URI."
+(defun eglotx--transform-command-object (server backend object uri tag-p)
+  "Tag (when TAG-P) or restore command IDs in OBJECT for BACKEND on SERVER."
   (if (not (listp object))
       object
     (let ((copy (copy-sequence object))
@@ -4018,79 +3969,65 @@ PRESERVED is an optional token set retained across a document mutation."
           (label (plist-get object :label)))
       (cond
        ((stringp command)
-        (setq copy
-              (plist-put copy :command
-                         (eglotx--command-token server backend command))))
+        (if tag-p
+            (setq copy (plist-put copy :command
+                                  (eglotx--command-token server backend command)))
+          (when-let* ((owner (gethash command (eglotx--command-owners server)))
+                      ((eq backend (eglotx--owner-backend owner))))
+            (setq copy (plist-put copy :command
+                                  (eglotx--owner-command owner))))))
        ((consp command)
         (setq copy
               (plist-put copy :command
-                         (eglotx--tag-command-object
-                          server backend command uri)))))
-      ;; InlayHintLabelPart carries its own nested Command.  Preserve the JSON
-      ;; sequence representation while recursively namespacing each part.
+                         (eglotx--transform-command-object
+                          server backend command uri tag-p)))))
       (when (and (plist-member object :label)
                  (or (vectorp label)
-                     (and (listp label)
-                          (not (eglotx--json-object-p label)))))
+                     (and (listp label) (not (eglotx--json-object-p label)))))
         (setq copy
               (plist-put
                copy :label
-               (if (vectorp label)
-                   (vconcat
-                    (mapcar (lambda (part)
-                              (eglotx--tag-command-object
-                               server backend part uri))
-                            (append label nil)))
-                 (mapcar (lambda (part)
-                           (eglotx--tag-command-object
-                            server backend part uri))
-                         label)))))
+               (eglotx--map-sequence
+                (lambda (part)
+                  (eglotx--transform-command-object
+                   server backend part uri tag-p))
+                label))))
       copy)))
+
+(defun eglotx--tag-command-object (server backend object uri)
+  "Namespace command in OBJECT for BACKEND within SERVER and associate URI."
+  (eglotx--transform-command-object server backend object uri t))
+
+(defun eglotx--ensure-segment-overrides (segment)
+  "Return SEGMENT's lazily allocated per-item override vector."
+  (or (eglotx--completion-segment-data segment)
+      (setf (eglotx--completion-segment-data segment)
+            (make-vector (- (eglotx--completion-segment-end segment)
+                            (eglotx--completion-segment-start segment))
+                         eglotx--missing-value))))
 
 (defun eglotx--tag-inline-completion-result (server backend value uri)
   "Namespace commands in BACKEND inline-completion VALUE through SERVER.
 URI is the source document associated with every returned item.  Preserve the
 protocol's InlineCompletionItem array and InlineCompletionList object shapes."
-  (cond
-   ((vectorp value)
-    (vconcat
-     (mapcar (lambda (item)
-               (eglotx--tag-command-object server backend item uri))
-             (append value nil))))
-   ((eglotx--json-object-p value)
-    (if (not (plist-member value :items))
-        value
-      (let ((copy (copy-sequence value))
-            (items (plist-get value :items)))
-        (plist-put
-         copy :items
-         (cond
-          ((vectorp items)
-           (vconcat
-            (mapcar (lambda (item)
-                      (eglotx--tag-command-object
-                       server backend item uri))
-                    (append items nil))))
-          ((and (listp items) (not (eglotx--json-object-p items)))
-           (mapcar (lambda (item)
-                     (eglotx--tag-command-object server backend item uri))
-                   items))
-          (t items))))))
-   ((listp value)
-    (mapcar (lambda (item)
-              (eglotx--tag-command-object server backend item uri))
-            value))
-   (t value)))
-
-(defun eglotx--code-action-documentation-commands (options)
-  "Return raw command IDs in CodeAction OPTIONS documentation."
-  (when (and (listp options) (plist-member options :documentation))
-    (cl-loop
-     for item in (eglotx--sequence-list (plist-get options :documentation))
-     for object = (and (listp item) (plist-get item :command))
-     for command = (and (listp object) (plist-get object :command))
-     when (stringp command)
-     collect command)))
+  (let ((tag-item (lambda (item)
+                    (eglotx--tag-command-object server backend item uri))))
+    (cond
+     ((vectorp value)
+      (eglotx--map-sequence tag-item value))
+     ((eglotx--json-object-p value)
+      (if (not (plist-member value :items))
+          value
+        (let ((copy (copy-sequence value))
+              (items (plist-get value :items)))
+          (plist-put copy :items
+                     (if (or (vectorp items)
+                             (and (listp items) (not (eglotx--json-object-p items))))
+                         (eglotx--map-sequence tag-item items)
+                       items)))))
+     ((listp value)
+      (mapcar tag-item value))
+     (t value))))
 
 (defun eglotx--tag-code-action-documentation
     (server backend documentation)
@@ -4105,50 +4042,8 @@ protocol's InlineCompletionItem array and InlineCompletionList object shapes."
         (unless (stringp command)
           (jsonrpc-error
            "CodeAction documentation commands must contain string IDs"))
-        (setq result
-              (nconc
-               result
-               (list
-                (eglotx--tag-command-object
-                 server backend item nil))))))
-    (vconcat result)))
-
-(defun eglotx--restore-command-object (server backend object)
-  "Restore command identifiers in OBJECT owned by BACKEND within SERVER."
-  (if (not (listp object))
-      object
-    (let ((copy (copy-sequence object))
-          (command (plist-get object :command))
-          (label (plist-get object :label)))
-      (cond
-       ((stringp command)
-        (when-let* ((owner (gethash command (eglotx--command-owners server)))
-                    ((eq backend (eglotx--owner-backend owner))))
-          (setq copy (plist-put copy :command
-                                (eglotx--owner-command owner)))))
-       ((consp command)
-        (setq copy
-              (plist-put copy :command
-                         (eglotx--restore-command-object
-                          server backend command)))))
-      (when (and (plist-member object :label)
-                 (or (vectorp label)
-                     (and (listp label)
-                          (not (eglotx--json-object-p label)))))
-        (setq copy
-              (plist-put
-               copy :label
-               (if (vectorp label)
-                   (vconcat
-                    (mapcar (lambda (part)
-                              (eglotx--restore-command-object
-                               server backend part))
-                            (append label nil)))
-                 (mapcar (lambda (part)
-                           (eglotx--restore-command-object
-                            server backend part))
-                         label)))))
-      copy)))
+        (push (eglotx--tag-command-object server backend item nil) result)))
+    (vconcat (nreverse result))))
 
 (defun eglotx--retag-completion-batch-item
     (server backend object uri commands-p token)
@@ -4163,15 +4058,9 @@ protocol's InlineCompletionItem array and InlineCompletionList object shapes."
       ;; completion and resolve.  A resolve response may omit unchanged
       ;; fields, so only an explicit value (including JSON null) replaces it.
       (when (plist-member object :data)
-        (let ((overrides
-               (or (eglotx--completion-segment-data segment)
-                   (setf (eglotx--completion-segment-data segment)
-                         (make-vector
-                          (- (eglotx--completion-segment-end segment)
-                             (eglotx--completion-segment-start segment))
-                          eglotx--missing-value)))))
-          (aset overrides (- index (eglotx--completion-segment-start segment))
-                (plist-get object :data))))
+        (aset (eglotx--ensure-segment-overrides segment)
+              (- index (eglotx--completion-segment-start segment))
+              (plist-get object :data)))
       (setq copy (plist-put copy :data token))
       (if commands-p
           (eglotx--tag-completion-command server backend copy object uri)
@@ -4216,21 +4105,9 @@ original compact batch has already left the retention ring."
                        :generation (and document
                                         (eglotx--document-generation
                                          document)))))
-          (if existing-token
-              (progn
-                (eglotx--store-owner-token server token owner)
-                (if document
-                    (if (eq kind 'diagnostic)
-                        (eglotx--owner-cache-insert
-                         server (eglotx--document-token-cache document) token)
-                      (eglotx--owner-cache-insert
-                       server (eglotx--document-owner-ring document) token))
-                  (eglotx--owner-cache-insert
-                   server (eglotx--orphan-owner-ring server) token))
-                (setq copy (plist-put copy :data token)))
-            (setq copy (plist-put copy :data
-                                  (eglotx--remember-token
-                                   server token owner uri))))
+          (setq copy (plist-put copy :data
+                                (eglotx--remember-token
+                                 server token owner uri)))
           (if commands-p
               (eglotx--tag-command-object server backend copy uri)
             copy)))))
@@ -4248,8 +4125,11 @@ original compact batch has already left the retention ring."
                (eglotx--plist-delete object :data))))
         (if (eq (eglotx--owner-kind owner) 'diagnostic)
             (if (eglotx--owner-source-present-p owner)
-                (plist-put copy :source
-                           (copy-tree (eglotx--owner-source owner)))
+                (progn
+                  (when (eq copy object)
+                    (setq copy (copy-sequence object)))
+                  (plist-put copy :source
+                             (copy-tree (eglotx--owner-source owner))))
               (eglotx--plist-delete copy :source))
           copy))
     object))
@@ -4299,21 +4179,18 @@ original compact batch has already left the retention ring."
 (defun eglotx--force-utf16-initialize (server params)
   "Return initialize PARAMS for SERVER restricted to UTF-16 positions."
   (let* ((copy (copy-tree params))
-         (capabilities (copy-sequence (or (plist-get copy :capabilities) nil)))
-         (general (copy-sequence (or (plist-get capabilities :general) nil)))
-         (text-document
-          (copy-sequence (or (plist-get capabilities :textDocument) nil)))
-         (completion
-          (copy-sequence (or (plist-get text-document :completion) nil)))
-         (completion-list
-          (copy-sequence (or (plist-get completion :completionList) nil))))
+         (capabilities (plist-get copy :capabilities))
+         (general (plist-get capabilities :general))
+         (text-document (plist-get capabilities :textDocument))
+         (completion (plist-get text-document :completion))
+         (completion-list (plist-get completion :completionList)))
     (when (and (eglotx--stream-diagnostics-p server)
                (listp (plist-get text-document :diagnostic)))
       (setq text-document
             (plist-put
              text-document :diagnostic
              (plist-put
-              (copy-sequence (plist-get text-document :diagnostic))
+              (plist-get text-document :diagnostic)
               :dynamicRegistration :json-false))))
     ;; The facade implements the two defaults needed for Tailwind's compact
     ;; wire path.  Data stays behind a shared ownership handle.  Edit ranges
@@ -4333,42 +4210,32 @@ original compact batch has already left the retention ring."
           copy (plist-put copy :capabilities capabilities))
     copy))
 
-(defun eglotx--transform-initialize (server backend params)
-  "Tailor initialize PARAMS for BACKEND through SERVER."
-  (let* ((copy (eglotx--force-utf16-initialize server params))
-         (base (plist-get copy :initializationOptions))
-         (options (eglotx--backend-overlay
-                   (eglotx--backend-initialization-options backend) base)))
-    (if (or options (plist-member copy :initializationOptions))
-        (plist-put copy :initializationOptions options)
-      copy)))
-
-(defun eglotx--transform-command-params (server backend params)
-  "Restore namespaced execute-command PARAMS for BACKEND using SERVER."
-  (if-let* ((command (plist-get params :command))
-            (owner (gethash command (eglotx--command-owners server)))
-            ((eq backend (eglotx--owner-backend owner))))
-      (plist-put (copy-sequence params) :command
-                 (eglotx--owner-command owner))
-    params))
-
 (defun eglotx--transform-client-params (server backend method params)
   "Use SERVER to transform client PARAMS for BACKEND and METHOD."
   (pcase method
-    (:initialize (eglotx--transform-initialize server backend params))
+    (:initialize
+     (let* ((copy (eglotx--force-utf16-initialize server params))
+            (options (eglotx--backend-overlay
+                      (eglotx--backend-initialization-options backend)
+                      (plist-get copy :initializationOptions))))
+       (if (or options (plist-member copy :initializationOptions))
+           (plist-put copy :initializationOptions options)
+         copy)))
     (:textDocument/diagnostic
      (eglotx--transform-document-diagnostic-params server backend params))
     (:workspace/executeCommand
-     (eglotx--transform-command-params server backend params))
+     (if-let* ((command (plist-get params :command))
+               (owner (gethash command (eglotx--command-owners server)))
+               ((eq backend (eglotx--owner-backend owner))))
+         (plist-put (copy-sequence params) :command
+                    (eglotx--owner-command owner))
+       params))
     (:textDocument/codeAction
      (eglotx--filter-code-action-diagnostics server backend params))
-    ((or :completionItem/resolve :codeAction/resolve :codeLens/resolve
-         :documentLink/resolve :inlayHint/resolve :workspaceSymbol/resolve
-         :callHierarchy/incomingCalls :callHierarchy/outgoingCalls
-         :typeHierarchy/supertypes :typeHierarchy/subtypes)
+    ((pred (lambda (m) (memq m eglotx--owner-route-methods)))
      (let ((restored (eglotx--restore-owned-params server backend params)))
        (if (plist-get (eglotx--policy method) :commands)
-           (eglotx--restore-command-object server backend restored)
+           (eglotx--transform-command-object server backend restored nil nil)
          restored)))
     (_ params)))
 
@@ -4401,8 +4268,20 @@ original compact batch has already left the retention ring."
             (puthash facade-token child-token reverse)
             (push (list backend child-token facade-token)
                   (eglotx--request-progress-mappings request))
+            (when (eq copy params)
+              (setq copy (copy-sequence params)))
             (setq copy (plist-put copy :workDoneToken child-token))))
         copy))))
+
+(defun eglotx--unlink-progress-mapping
+    (backend forward-key reverse-key)
+  "Remove bidirectional progress keys FORWARD-KEY and REVERSE-KEY on BACKEND."
+  (let ((forward (eglotx--backend-progress-forward backend))
+        (reverse (eglotx--backend-progress-reverse backend)))
+    (when (equal (gethash forward-key forward) reverse-key)
+      (remhash forward-key forward))
+    (when (equal (gethash reverse-key reverse) forward-key)
+      (remhash reverse-key reverse))))
 
 (defun eglotx--end-progress (server backend child-token facade-token)
   "End active CHILD-TOKEN progress from BACKEND on SERVER at FACADE-TOKEN."
@@ -4419,13 +4298,16 @@ original compact batch has already left the retention ring."
   "End and release every progress mapping owned by REQUEST in SERVER."
   (dolist (mapping (eglotx--request-progress-mappings request))
     (pcase-let ((`(,backend ,child-token ,facade-token) mapping))
-      (let ((forward (eglotx--backend-progress-forward backend))
-            (reverse (eglotx--backend-progress-reverse backend)))
-        (eglotx--end-progress server backend child-token facade-token)
-        (when (equal (gethash child-token forward) facade-token)
-          (remhash child-token forward))
-        (when (equal (gethash facade-token reverse) child-token)
-          (remhash facade-token reverse)))))
+      (eglotx--unlink-progress-mapping backend child-token facade-token)
+      (condition-case err
+          (eglotx--end-progress server backend child-token facade-token)
+        (error
+         (display-warning
+          'eglotx
+          (format "Progress end failed for %s: %s"
+                  (eglotx--backend-name backend)
+                  (error-message-string err))
+          :warning)))))
   (setf (eglotx--request-progress-mappings request) nil))
 
 (defun eglotx--compile-static-selectors (capabilities)
@@ -4543,7 +4425,7 @@ Use LABEL in protocol errors."
            (t
             ;; Leave a malformed non-sequence selector intact for validation.
             (setq restricted selector)))
-          (plist-put options :documentSelector
+          (plist-put (copy-sequence options) :documentSelector
                      (if sequence-p
                          (vconcat (nreverse restricted))
                        restricted)))))))
@@ -4571,6 +4453,15 @@ Use LABEL in protocol errors."
          (concat remote local)))
      (error "Cannot convert LSP URI %S" uri))))
 
+(defun eglotx--compile-glob (pattern)
+  "Return a compiled predicate for glob PATTERN, using a bounded cache."
+  (or (gethash pattern eglotx--glob-predicate-cache)
+      (progn
+        (when (>= (hash-table-count eglotx--glob-predicate-cache) 4096)
+          (clrhash eglotx--glob-predicate-cache))
+        (puthash pattern (eglot--glob-compile pattern t t)
+                 eglotx--glob-predicate-cache))))
+
 (defun eglotx--compile-document-selector (selector)
   "Compile an LSP document SELECTOR into a vector of filters.
 Nil means the protocol's universal null selector."
@@ -4597,22 +4488,19 @@ Nil means the protocol's universal null selector."
           (unless (or (null pattern) (stringp pattern))
             (jsonrpc-error "Invalid documentSelector pattern"))
           (eglotx--document-filter-create
-           :language language :scheme scheme
-           :predicate (and pattern (eglot--glob-compile pattern t t)))))
+           :language language
+           :scheme (and scheme (downcase scheme))
+           :predicate (and pattern (eglotx--compile-glob pattern)))))
       (eglotx--bounded-document-selector selector)))))
-
-(defun eglotx--uri-scheme (uri)
-  "Return URI's lowercase scheme, or nil."
-  (when (and (stringp uri) (string-match "\\`\\([^:/]+\\):" uri))
-    (downcase (match-string 1 uri))))
 
 (defun eglotx--document-filter-matches-p (server filter uri language-id)
   "Return non-nil when FILTER matches URI and LANGUAGE-ID for SERVER."
   (and (or (null (eglotx--document-filter-language filter))
            (equal (eglotx--document-filter-language filter) language-id))
        (or (null (eglotx--document-filter-scheme filter))
-           (equal (downcase (eglotx--document-filter-scheme filter))
-                  (eglotx--uri-scheme uri)))
+           (equal (eglotx--document-filter-scheme filter)
+                  (when (and (stringp uri) (string-match "\\`\\([^:/]+\\):" uri))
+                    (downcase (match-string 1 uri)))))
        (or (null (eglotx--document-filter-predicate filter))
            (condition-case nil
                (let* ((path (eglotx--uri-to-path server uri))
@@ -4670,28 +4558,17 @@ Nil means the protocol's universal null selector."
           :kind kind)))
 
 (defun eglotx--compile-file-watcher (server watcher)
-  "Compile one LSP file WATCHER for SERVER into an `eglotx--watcher'."
+  "Compile one normalized LSP file WATCHER for SERVER into an `eglotx--watcher'."
   (let* ((glob (plist-get watcher :globPattern))
-         (relative-p (and (listp glob) (plist-member glob :pattern)))
-         (pattern (if relative-p (plist-get glob :pattern) glob))
-         (base-uri (and relative-p (plist-get glob :baseUri)))
-         (uri (if (listp base-uri) (plist-get base-uri :uri) base-uri))
+         (base-uri (and (listp glob) (plist-get glob :baseUri)))
+         (pattern (if base-uri (plist-get glob :pattern) glob))
          (kind (or (plist-get watcher :kind) 7)))
-    (unless (and (stringp pattern) (integerp kind) (>= kind 0))
-      (jsonrpc-error "Invalid workspace/didChangeWatchedFiles watcher"))
     (eglotx--watcher-create
-     :predicate (eglot--glob-compile pattern t t)
-     :base-path (and uri
+     :predicate (eglotx--compile-glob pattern)
+     :base-path (and base-uri
                      (file-name-as-directory
-                      (eglotx--uri-to-path server uri)))
+                      (eglotx--uri-to-path server base-uri)))
      :kind kind)))
-
-(defun eglotx--physical-file-watcher (_server watcher)
-  "Return a detached physical projection of normalized WATCHER.
-The required Eglot 1.24 supports RelativePattern objects, including bases
-outside the project.  Preserve those bases so Eglot can group the watches
-and enforce `eglot-watch-files-outside-project-root' itself."
-  (copy-tree watcher))
 
 (defun eglotx--file-watcher-less-p (left right)
   "Return non-nil when physical watcher LEFT sorts before RIGHT."
@@ -4710,9 +4587,10 @@ and enforce `eglot-watch-files-outside-project-root' itself."
      (t (< (plist-get left :kind) (plist-get right :kind))))))
 
 (defun eglotx--collect-file-watch-state
-    (server &optional staged-backend staged-registrations)
+    (server &optional staged-backend staged-registrations enforce-limit-p)
   "Return (WATCHERS . SELECTORS) for SERVER logical registrations.
-When STAGED-BACKEND is non-nil, use STAGED-REGISTRATIONS for that backend."
+When STAGED-BACKEND is non-nil, use STAGED-REGISTRATIONS for that backend.
+When ENFORCE-LIMIT-P is non-nil, enforce `eglotx-file-watcher-limit'."
   (let ((selectors (make-hash-table :test #'eq))
         (physical-seen (make-hash-table :test #'equal))
         (watcher-count 0)
@@ -4727,18 +4605,17 @@ When STAGED-BACKEND is non-nil, use STAGED-REGISTRATIONS for that backend."
              (when (eq (car registration)
                        :workspace/didChangeWatchedFiles)
                (seq-doseq (watcher (plist-get (cdr registration) :watchers))
-                 (when (>= watcher-count eglotx-file-watcher-limit)
+                 (when (and enforce-limit-p
+                            (>= watcher-count eglotx-file-watcher-limit))
                    (jsonrpc-error
                     "Watched-file registrations exceed the %d-pattern limit"
                     eglotx-file-watcher-limit))
                  (cl-incf watcher-count)
                  (push (eglotx--compile-file-watcher server watcher)
                        backend-selectors)
-                 (let ((physical
-                        (eglotx--physical-file-watcher server watcher)))
-                   (unless (gethash physical physical-seen)
-                     (puthash physical t physical-seen)
-                     (push physical watchers))))))
+                 (unless (gethash watcher physical-seen)
+                   (puthash watcher t physical-seen)
+                   (push (copy-tree watcher) watchers)))))
            (if (eq backend staged-backend)
                staged-registrations
              (eglotx--backend-registration-methods backend)))
@@ -4902,6 +4779,46 @@ historical LSP misspelling accepted by Eglot."
      (plist-get params key) eglotx-file-watcher-limit
      (if register-p "Registrations" "Unregistrations"))))
 
+(defun eglotx--watchers-match-p (raw-watchers active-watchers)
+  "Validate RAW-WATCHERS without allocation and compare to ACTIVE-WATCHERS."
+  (let* ((vec-p (vectorp raw-watchers))
+         (len (length raw-watchers)))
+    (and (= len (length active-watchers))
+         (let ((idx 0)
+               (tail (unless vec-p raw-watchers))
+               (match t))
+           (while (and match (< idx len))
+             (let* ((w (if vec-p (aref raw-watchers idx) (pop tail)))
+                    (a (aref active-watchers idx)))
+               (unless (eglotx--json-object-p w)
+                 (jsonrpc-error "Invalid workspace/didChangeWatchedFiles watcher"))
+               (let* ((glob (plist-get w :globPattern))
+                      (rel-p (and (eglotx--json-object-p glob)
+                                  (plist-member glob :pattern)))
+                      (pat (if rel-p (plist-get glob :pattern) glob))
+                      (base (and rel-p (plist-get glob :baseUri)))
+                      (uri (if (eglotx--json-object-p base)
+                               (plist-get base :uri)
+                             base))
+                      (kind (or (plist-get w :kind) 7)))
+                 (unless (and (stringp pat)
+                              (integerp kind)
+                              (>= kind 0)
+                              (or (not rel-p) (stringp uri)))
+                   (jsonrpc-error "Invalid workspace/didChangeWatchedFiles watcher"))
+                 (let* ((aglob (plist-get a :globPattern))
+                        (arel-p (and (listp aglob) (plist-member aglob :pattern)))
+                        (apat (if arel-p (plist-get aglob :pattern) aglob))
+                        (auri (and arel-p (plist-get aglob :baseUri)))
+                        (akind (plist-get a :kind)))
+                   (unless (and (eq (and rel-p t) (and arel-p t))
+                                (= kind akind)
+                                (equal pat apat)
+                                (or (not rel-p) (equal uri auri)))
+                     (setq match nil)))))
+             (cl-incf idx))
+           match))))
+
 (defun eglotx--handle-registration-request
     (server backend params register-p)
   "Apply BACKEND's watched-files registration PARAMS through SERVER.
@@ -4911,10 +4828,15 @@ Like Eglot, accept well-formed unregistration of absent IDs as a no-op.
 Repeated registrations must match their existing normalized options; a
 changed registration requires explicit unregistration first."
   (let* ((staged (eglotx--backend-registration-methods backend))
-         (seen (make-hash-table :test #'equal))
+         (entries (eglotx--registration-entries params register-p))
+         (entry-count (length entries))
+         (seen (if (> entry-count 8)
+                   (make-hash-table :test #'equal)
+                 nil))
+         seen-list
          watcher-count
          changed-p)
-    (dolist (entry (eglotx--registration-entries params register-p))
+    (dolist (entry entries)
       (let* ((id (plist-get entry :id))
              (raw-method (plist-get entry :method))
              (method (and (stringp raw-method)
@@ -4928,9 +4850,15 @@ changed registration requires explicit unregistration first."
         (when (and register-p (not (eq method :workspace/didChangeWatchedFiles)))
           (jsonrpc-error
            "Eglot did not negotiate dynamic registration for %s" method))
-        (when (gethash id seen)
-          (jsonrpc-error "Duplicate registration ID %s" id))
-        (puthash id t seen)
+        (when (> entry-count 1)
+          (if seen
+              (progn
+                (when (gethash id seen)
+                  (jsonrpc-error "Duplicate registration ID %s" id))
+                (puthash id t seen))
+            (when (member id seen-list)
+              (jsonrpc-error "Duplicate registration ID %s" id))
+            (push id seen-list)))
         (if register-p
             (progn
               (unless (eglotx--backend-allows-p backend method)
@@ -4940,14 +4868,33 @@ changed registration requires explicit unregistration first."
                 (unless (eglotx--json-object-p options)
                   (jsonrpc-error
                    "Watched-files registration needs registerOptions"))
-                (let ((watchers
-                       (eglotx--bounded-sequence-list
-                        (plist-get options :watchers)
-                        eglotx-file-watcher-limit "Watchers")))
-                  (unless watchers
+                (let* ((raw-watchers (plist-get options :watchers))
+                       (raw-len (cond
+                                 ((vectorp raw-watchers)
+                                  (let ((n (length raw-watchers)))
+                                    (when (> n eglotx-file-watcher-limit)
+                                      (jsonrpc-error
+                                       "Watchers exceeds the %d-entry limit"
+                                       eglotx-file-watcher-limit))
+                                    n))
+                                 ((and (listp raw-watchers)
+                                       (not (eglotx--json-object-p raw-watchers)))
+                                  (setq raw-watchers
+                                        (eglotx--bounded-sequence-list
+                                         raw-watchers eglotx-file-watcher-limit
+                                         "Watchers"))
+                                  (length raw-watchers))
+                                 (t (jsonrpc-error "Watchers must be an array")))))
+                  (when (zerop raw-len)
                     (jsonrpc-error
                      "Watched-files registration needs at least one watcher"))
-                  (unless active
+                  (if active
+                      (unless (and (eq (car active) method)
+                                   (eglotx--watchers-match-p
+                                    raw-watchers
+                                    (plist-get (cdr active) :watchers)))
+                        (jsonrpc-error
+                         "Registration ID %s is active with different options" id))
                     ;; A replay retains nothing new, even if the user lowered
                     ;; the limit.  Count current capacity once, on the first
                     ;; actual addition, before normalizing its payload.
@@ -4962,25 +4909,24 @@ changed registration requires explicit unregistration first."
                              (cl-incf watcher-count
                                       (length (plist-get (cdr registration) :watchers))))
                            (eglotx--backend-registration-methods candidate)))))
-                    (when (> (+ watcher-count (length watchers))
+                    (when (> (+ watcher-count raw-len)
                              eglotx-file-watcher-limit)
                       (jsonrpc-error
                        "Watched-file registrations exceed the %d-pattern limit"
-                       eglotx-file-watcher-limit)))
-                  ;; Normalize before comparing replayed options.  Only new
-                  ;; registrations consume retained capacity or schedule work.
-                  (let ((registration
-                         (cons method
-                               (list :watchers
-                                     (vconcat
-                                      (mapcar
-                                       #'eglotx--normalize-file-watcher
-                                       watchers))))))
-                    (if active
-                        (unless (equal active registration)
-                          (jsonrpc-error
-                           "Registration ID %s is active with different options" id))
-                      (cl-incf watcher-count (length watchers))
+                       eglotx-file-watcher-limit))
+                    (let* ((norm-vec (make-vector raw-len nil))
+                           (registration (cons method (list :watchers norm-vec))))
+                      (if (vectorp raw-watchers)
+                          (dotimes (idx raw-len)
+                            (aset norm-vec idx
+                                  (eglotx--normalize-file-watcher
+                                   (aref raw-watchers idx))))
+                        (let ((idx 0))
+                          (dolist (w raw-watchers)
+                            (aset norm-vec idx
+                                  (eglotx--normalize-file-watcher w))
+                            (cl-incf idx))))
+                      (cl-incf watcher-count raw-len)
                       (unless changed-p
                         (setq staged (copy-hash-table staged)
                               changed-p t))
@@ -4997,7 +4943,8 @@ changed registration requires explicit unregistration first."
     ;; after the child receives its response rather than in this callback.
     (when changed-p
       (let ((state
-             (eglotx--collect-file-watch-state server backend staged)))
+             (eglotx--collect-file-watch-state
+              server backend staged register-p)))
         (setf (eglotx--backend-registration-methods backend) staged
               (eglotx--watch-selectors server) (cdr state))
         (eglotx--schedule-file-watch-rebuild server nil state)))
@@ -5047,25 +4994,6 @@ changed registration requires explicit unregistration first."
        (signal (car err) (cdr err)))))
   nil)
 
-(defun eglotx--transform-backend-request (server backend method params)
-  "Namespace request PARAMS from BACKEND for SERVER facade METHOD."
-  (pcase (eglotx--method-key method)
-    (:window/workDoneProgress/create
-     (plist-put (copy-sequence params) :token
-                (eglotx--namespace-progress
-                 server backend (plist-get params :token))))
-    (_ params)))
-
-(defun eglotx--transform-configuration-response (backend response)
-  "Apply BACKEND settings overlay to workspace/configuration RESPONSE."
-  (let ((settings (eglotx--backend-settings backend)))
-    (if (and settings (vectorp response))
-        (vconcat
-         (mapcar (lambda (item)
-                   (eglotx--backend-overlay settings item))
-                 (append response nil)))
-      response)))
-
 (defun eglotx--dispatch-backend-request
     (server backend connection method params)
   "Dispatch one child request while preserving its connection-scoped ID.
@@ -5084,8 +5012,7 @@ immediately; a nested outer handler converts its result at this boundary."
         (jsonrpc-error :code -32600 :message "Invalid JSON-RPC request ID"))
       (let* ((active (eglotx--child-active-inbound-requests connection))
              (tag (make-symbol "eglotx-inbound-request"))
-             (request (eglotx--inbound-request-create
-                       :id child-id :tag tag))
+             (request (eglotx--inbound-request-create :tag tag))
              outcome)
         ;; A remote endpoint must not reuse an ID until its request completes.
         ;; Refuse a nested duplicate instead of replacing the cancellation
@@ -5149,10 +5076,14 @@ affecting any facade request or other child connection."
                                    (plist-get params :token)))
               (forward (and progress-create-p
                             (eglotx--backend-progress-forward backend)))
-              (missing (make-symbol "missing"))
-              (old (and forward (gethash original-token forward missing)))
+              (old (and forward
+                        (gethash original-token forward eglotx--missing-value)))
               (transformed
-               (eglotx--transform-backend-request server backend key params))
+               (if (eq key :window/workDoneProgress/create)
+                   (plist-put (copy-sequence params) :token
+                              (eglotx--namespace-progress
+                               server backend (plist-get params :token)))
+                 params))
               (facade-token (and progress-create-p
                                  (plist-get transformed :token))))
          (let (committed result)
@@ -5162,38 +5093,50 @@ affecting any facade request or other child connection."
                        (let ((response
                               (funcall
                                (jsonrpc--request-dispatcher server)
-                               server facade-method transformed)))
-                         (if (eq key :workspace/configuration)
-                             (eglotx--transform-configuration-response
-                              backend response)
+                               server facade-method transformed))
+                             (settings (eglotx--backend-settings backend)))
+                         (if (and (eq key :workspace/configuration)
+                                  settings (vectorp response))
+                             (vconcat
+                              (mapcar (lambda (item)
+                                        (eglotx--backend-overlay settings item))
+                                      (append response nil)))
                            response)))
                  (setq committed t)
                  result)
              ;; Roll back only mappings created by this request.  An existing
              ;; progress token belongs to an earlier accepted create request.
              ;; `unwind-protect' covers quit/throw as well as ordinary errors.
-             (when (and (not committed) progress-create-p (eq old missing)
-                        (equal (gethash original-token forward) facade-token))
-               (remhash original-token forward)
-               (when (equal
-                      (gethash facade-token
-                               (eglotx--backend-progress-reverse backend))
-                      original-token)
-                 (remhash facade-token
-                          (eglotx--backend-progress-reverse backend)))))))))))
+             (when (and (or (not committed)
+                            (and eglotx--current-inbound-request
+                                 (eglotx--inbound-request-cancelled-p
+                                  eglotx--current-inbound-request)))
+                        progress-create-p (eq old eglotx--missing-value))
+               (eglotx--unlink-progress-mapping
+                backend original-token facade-token)))))))))
 
 ;; Document synchronization and notifications.
 
-(defun eglotx--utf16-width (character)
-  "Return the UTF-16 code-unit width of CHARACTER."
-  (if (> character #xffff) 2 1))
+(defun eglotx--valid-lsp-position-fields (position)
+  "Return (LINE . COLUMN) from valid LSP POSITION, or signal `eglotx-error'."
+  (let ((line (if (and (listp position) (plist-member position :line))
+                  (plist-get position :line)
+                0))
+        (column (if (and (listp position) (plist-member position :character))
+                    (plist-get position :character)
+                  0)))
+    (unless (and (integerp line) (>= line 0)
+                 (integerp column) (>= column 0))
+      (signal 'eglotx-error '("Invalid LSP position")))
+    (cons line column)))
 
 (defun eglotx--position-index (text position)
   "Translate UTF-16 LSP POSITION into a character index in TEXT."
-  (let ((line (or (plist-get position :line) 0))
-        (column (or (plist-get position :character) 0))
-        (index 0)
-        (length (length text)))
+  (let* ((pair (eglotx--valid-lsp-position-fields position))
+         (line (car pair))
+         (column (cdr pair))
+         (index 0)
+         (length (length text)))
     (dotimes (_ line)
       (let ((newline (string-search "\n" text index)))
         (unless newline
@@ -5203,25 +5146,89 @@ affecting any facade request or other child connection."
       (while (< units column)
         (when (or (>= index length) (eq (aref text index) ?\n))
           (signal 'eglotx-error '("LSP character is beyond line end")))
-        (cl-incf units (eglotx--utf16-width (aref text index)))
+        (cl-incf units (if (> (aref text index) #xffff) 2 1))
         (cl-incf index))
       (unless (= units column)
         (signal 'eglotx-error '("LSP position splits a UTF-16 surrogate pair"))))
     index))
 
-(defun eglotx--apply-content-change (text change)
-  "Apply one LSP content CHANGE to TEXT and return the result."
-  (if-let* ((range (plist-get change :range)))
-      (let ((start (eglotx--position-index text (plist-get range :start)))
-            (end (eglotx--position-index text (plist-get range :end))))
-        (concat (substring text 0 start)
-                (or (plist-get change :text) "")
-                (substring text end)))
-    (or (plist-get change :text) "")))
+(defun eglotx--buffer-advance-utf16 (column)
+  "Advance point by COLUMN UTF-16 code units along the current line."
+  (let ((eol (line-end-position))
+        (rem column))
+    (while (> rem 0)
+      (let ((skipped (skip-chars-forward "\001-\011\013-\177"
+                                         (min eol (+ (point) rem)))))
+        (setq rem (- rem skipped))
+        (when (> rem 0)
+          (let ((pt (point)))
+            (when (= pt eol)
+              (signal 'eglotx-error '("LSP character is beyond line end")))
+            (if (> (char-after pt) #xffff)
+                (progn
+                  (when (= rem 1)
+                    (signal 'eglotx-error
+                            '("LSP position splits a UTF-16 surrogate pair")))
+                  (setq rem (- rem 2)))
+              (setq rem (1- rem)))
+            (forward-char 1)))))))
 
 (defun eglotx--apply-content-changes (text changes)
   "Apply LSP content CHANGES sequentially to TEXT."
-  (seq-reduce #'eglotx--apply-content-change (append changes nil) text))
+  (if (zerop (length changes))
+      text
+    (let ((seq (if (vectorp changes) nil changes))
+          (len (if (vectorp changes) (length changes) 0))
+          (idx 0))
+      (with-temp-buffer
+        (insert text)
+        (goto-char (point-min))
+        (let ((cur-line 0))
+          (while (if seq seq (< idx len))
+            (let ((change (if seq (pop seq) (prog1 (aref changes idx) (cl-incf idx)))))
+              (if-let* ((range (plist-get change :range)))
+                  (let* ((sp (eglotx--valid-lsp-position-fields
+                              (plist-get range :start)))
+                         (ep (eglotx--valid-lsp-position-fields
+                              (plist-get range :end)))
+                         (s-line (car sp))
+                         (s-col (cdr sp))
+                         (e-line (car ep))
+                         (e-col (cdr ep))
+                         (diff (- s-line cur-line))
+                         start-pt end-pt)
+                    (when (or (< e-line s-line)
+                              (and (= e-line s-line) (< e-col s-col)))
+                      (signal 'eglotx-error '("LSP change range is reversed")))
+                    (if (zerop diff)
+                        (beginning-of-line)
+                      (let ((rem (forward-line diff)))
+                        (when (or (/= rem 0) (and (> diff 0) (not (bolp))))
+                          (signal 'eglotx-error
+                                  '("LSP position is beyond document end")))))
+                    (eglotx--buffer-advance-utf16 s-col)
+                    (setq start-pt (point))
+                    (if (= e-line s-line)
+                        (eglotx--buffer-advance-utf16 (- e-col s-col))
+                      (let ((rem (forward-line (- e-line s-line))))
+                        (when (or (/= rem 0) (not (bolp)))
+                          (signal 'eglotx-error
+                                  '("LSP position is beyond document end"))))
+                      (eglotx--buffer-advance-utf16 e-col))
+                    (setq end-pt (point))
+                    (delete-region start-pt end-pt)
+                    (let ((ins (or (plist-get change :text) ""))
+                          (nl 0)
+                          (p -1))
+                      (insert ins)
+                      (while (setq p (string-search "\n" ins (1+ p)))
+                        (cl-incf nl))
+                      (setq cur-line (+ s-line nl))))
+                (erase-buffer)
+                (insert (or (plist-get change :text) ""))
+                (goto-char (point-min))
+                (setq cur-line 0)))))
+        (buffer-string)))))
 
 (defun eglotx--sync-kind (backend &optional server params)
   "Return BACKEND's initialize-time TextDocumentSyncKind."
@@ -5292,43 +5299,54 @@ Send PARAMS when PARAMS-PRESENT-P is non-nil; otherwise omit them."
                 (string-prefix-p "../" relative))
       relative)))
 
-(defun eglotx--watcher-matches-change-p (server watcher change)
-  "Return non-nil when SERVER WATCHER selects one file CHANGE."
-  (condition-case nil
-      (let* ((type (plist-get change :type))
+(defun eglotx--route-watched-files (server method params)
+  "Route watched-file METHOD and PARAMS only to matching SERVER owners."
+  (let* ((changes (or (plist-get params :changes) []))
+         (count (length changes))
+         (project-dir (eglotx--project-directory server))
+         (prepared (make-vector count nil)))
+    (dotimes (idx count)
+      (let* ((change (aref changes idx))
+             (type (plist-get change :type))
              (bit (and (integerp type) (<= 1 type) (<= type 3)
                        (ash 1 (1- type))))
              (path (and bit
-                        (eglotx--uri-to-path
-                         server (plist-get change :uri))))
-             (base (eglotx--watcher-base-path watcher))
-             (predicate (eglotx--watcher-predicate watcher)))
-        (and path
-             (> (logand (eglotx--watcher-kind watcher) bit) 0)
-             (if base
-                 (when-let* ((candidate
-                              (eglotx--relative-candidate path base)))
-                   (funcall predicate candidate))
-               (or (funcall predicate path)
-                   (when-let* ((candidate
-                                (eglotx--relative-candidate
-                                 path (eglotx--project-directory server))))
-                     (funcall predicate candidate))))))
-    (error nil)))
-
-(defun eglotx--route-watched-files (server method params)
-  "Route watched-file METHOD and PARAMS only to matching SERVER owners."
-  (let ((changes (or (plist-get params :changes) [])))
+                        (ignore-errors
+                          (eglotx--uri-to-path
+                           server (plist-get change :uri)))))
+             (rel (and path (eglotx--relative-candidate path project-dir))))
+        (when path
+          (aset prepared idx (vector change bit path rel nil)))))
     (dolist (backend (eglotx--backends server))
       (when-let* ((selectors (gethash backend (eglotx--watch-selectors server))))
         (let (matching)
-          (seq-doseq (change changes)
-            (when (seq-some
-                   (lambda (watcher)
-                     (eglotx--watcher-matches-change-p
-                      server watcher change))
-                   selectors)
-              (push change matching)))
+          (dotimes (idx count)
+            (when-let* ((entry (aref prepared idx)))
+              (let ((bit (aref entry 1))
+                    (path (aref entry 2))
+                    (rel (aref entry 3))
+                    (matched nil)
+                    (tail selectors))
+                (while (and (not matched) tail)
+                  (let* ((watcher (car tail)))
+                    (when (> (logand (eglotx--watcher-kind watcher) bit) 0)
+                      (let ((base (eglotx--watcher-base-path watcher))
+                            (pred (eglotx--watcher-predicate watcher)))
+                        (setq matched
+                              (if base
+                                  (let* ((cache (aref entry 4))
+                                         (hit (assoc base cache)))
+                                    (unless hit
+                                      (setq hit (cons base
+                                                      (eglotx--relative-candidate
+                                                       path base)))
+                                      (aset entry 4 (cons hit cache)))
+                                    (and (cdr hit) (funcall pred (cdr hit))))
+                                (or (funcall pred path)
+                                    (and rel (funcall pred rel))))))))
+                  (setq tail (cdr tail)))
+                (when matched
+                  (push (aref entry 0) matching)))))
           (when matching
             (eglotx--notify-backend
              server backend method
@@ -5395,6 +5413,19 @@ provider for that operation."
     (puthash identity epoch (eglotx--document-mutation-epochs server))
     epoch))
 
+(defun eglotx--retire-closed-document-mutation-epoch (server identity)
+  "Record closed IDENTITY in SERVER's bounded mutation-epoch ring."
+  (let ((ring (eglotx--document-mutation-epoch-ring server))
+        (table (eglotx--document-mutation-epochs server)))
+    (when (= (ring-length ring) (ring-size ring))
+      (let ((evicted (ring-remove ring)))
+        (unless (eglotx--document-for-uri server evicted)
+          (let ((evicted-epoch (gethash evicted table 0)))
+            (when (> evicted-epoch (eglotx--document-mutation-floor server))
+              (setf (eglotx--document-mutation-floor server) evicted-epoch)))
+          (remhash evicted table))))
+    (ring-insert ring identity)))
+
 
 (defun eglotx--did-open (server method params)
   "Track and forward didOpen METHOD with PARAMS through SERVER."
@@ -5457,7 +5488,7 @@ provider for that operation."
                              (eglotx--backend-accepts-params-p
                               server backend method params))
                    collect
-                   (cons backend (eglotx--sync-kind backend server params))))
+                   (cons backend (eglotx--sync-kind backend))))
          (full-p (seq-some (lambda (route) (= (cdr route) 1)) routes))
          (buffer-text (and full-p
                            (eglotx--visiting-buffer-text server uri)))
@@ -5507,7 +5538,8 @@ provider for that operation."
       (remhash (eglotx--document-uri document) (eglotx--documents server))
       (when (eq (gethash identity (eglotx--document-identities server))
                 document)
-        (remhash identity (eglotx--document-identities server))))))
+        (remhash identity (eglotx--document-identities server))))
+    (eglotx--retire-closed-document-mutation-epoch server identity)))
 
 (defun eglotx--did-save (server method params)
   "Forward didSave METHOD and PARAMS per SERVER backend sync options."
@@ -5523,33 +5555,6 @@ provider for that operation."
            (eglotx--plist-delete params :text))
          t)))))
 
-(defun eglotx--will-save (server method params)
-  "Forward will-save METHOD and PARAMS to requesting SERVER backends."
-  (dolist (backend (eglotx--backends server))
-    (when (eglotx--sync-will-save-p backend method server params)
-      (eglotx--notify-backend server backend method params t))))
-
-(defun eglotx--did-change-configuration (server method params)
-  "Apply SERVER settings before forwarding configuration METHOD and PARAMS."
-  (dolist (backend (eglotx--backends server))
-    (let* ((copy (copy-sequence params))
-           (settings
-            (eglotx--backend-overlay
-             (eglotx--backend-settings backend)
-             (plist-get params :settings))))
-      (eglotx--notify-backend server backend method
-                              (plist-put copy :settings settings) t))))
-
-(defun eglotx--cancel-progress (server method params)
-  "Route namespaced progress cancellation METHOD and PARAMS through SERVER."
-  (let ((token (plist-get params :token)))
-    (dolist (backend (eglotx--backends server))
-      (when-let* ((original
-                   (gethash token (eglotx--backend-progress-reverse backend))))
-        (eglotx--notify-backend
-         server backend method
-         (plist-put (copy-sequence params) :token original) t)))))
-
 (defun eglotx--dispatch-notification
     (server method params params-present-p)
   "Dispatch client notification METHOD and PARAMS from SERVER."
@@ -5562,21 +5567,37 @@ provider for that operation."
       (:textDocument/didChange (eglotx--did-change server key params))
       (:textDocument/didClose (eglotx--did-close server key params))
       (:textDocument/didSave (eglotx--did-save server key params))
-      (:textDocument/willSave (eglotx--will-save server key params))
+      (:textDocument/willSave
+       (dolist (backend (eglotx--backends server))
+         (when (eglotx--sync-will-save-p backend key server params)
+           (eglotx--notify-backend server backend key params t))))
       (:workspace/didChangeConfiguration
-       (eglotx--did-change-configuration server key params))
+       (dolist (backend (eglotx--backends server))
+         (when (and (eglotx--backend-running-p backend)
+                    (eglotx--backend-allows-p backend key))
+           (let ((settings (eglotx--backend-overlay
+                            (eglotx--backend-settings backend)
+                            (plist-get params :settings))))
+             (eglotx--notify-backend
+              server backend key
+              (plist-put (copy-sequence params) :settings settings) t)))))
       (:workspace/didChangeWatchedFiles
        (eglotx--route-watched-files server key params))
       (:workspace/didChangeWorkspaceFolders
        (eglotx--route-workspace-notification server key params nil))
-      ((or :workspace/didCreateFiles :workspace/didRenameFiles
-           :workspace/didDeleteFiles)
+      ((pred (lambda (k)
+               (alist-get k eglotx--workspace-file-operation-methods)))
        (eglotx--route-workspace-notification server key params t))
-      ((or :notebookDocument/didOpen :notebookDocument/didChange
-           :notebookDocument/didSave :notebookDocument/didClose)
+      ((pred (lambda (k) (memq k eglotx--notebook-sync-methods)))
        (eglotx--route-pinned-notification server key params))
       (:window/workDoneProgress/cancel
-       (eglotx--cancel-progress server key params))
+       (let ((token (plist-get params :token)))
+         (dolist (backend (eglotx--backends server))
+           (when-let* ((orig (gethash token
+                                      (eglotx--backend-progress-reverse backend))))
+             (eglotx--notify-backend
+              server backend key
+              (plist-put (copy-sequence params) :token orig) t)))))
       (:initialized
        (eglotx--broadcast-notification server key params params-present-p)
        (dolist (backend (eglotx--backends server))
@@ -5586,15 +5607,6 @@ provider for that operation."
        (eglotx--broadcast-notification
         server key params params-present-p)))))
 
-(defun eglotx--prefix-message (backend params)
-  "Prefix message in PARAMS with BACKEND's name."
-  (if (and eglotx-prefix-server-messages
-           (stringp (plist-get params :message)))
-      (plist-put (copy-sequence params) :message
-                 (format "[%s] %s" (eglotx--backend-name backend)
-                         (plist-get params :message)))
-    params))
-
 (defun eglotx--transform-progress-notification (server backend params)
   "Translate a known work-done progress token in BACKEND PARAMS.
 Unknown, malformed, late, and out-of-order notifications are consumed."
@@ -5602,7 +5614,6 @@ Unknown, malformed, late, and out-of-order notifications are consumed."
   (when (and (listp params) (plist-member params :token))
     (let* ((original (plist-get params :token))
            (forward (eglotx--backend-progress-forward backend))
-           (reverse (eglotx--backend-progress-reverse backend))
            (active (eglotx--backend-progress-active backend))
            (facade-token
             (and (or (stringp original) (integerp original))
@@ -5620,19 +5631,11 @@ Unknown, malformed, late, and out-of-order notifications are consumed."
            (when (gethash original active)
              (plist-put (copy-sequence params) :token facade-token)))
           ("end"
-           (if (not (gethash original active))
-               ;; An accepted create followed by an invalid terminal message
-               ;; must not leak its connection-scoped mapping forever.
-               (progn
-                 (remhash original forward)
-                 (when (equal (gethash facade-token reverse) original)
-                   (remhash facade-token reverse))
-                 nil)
-             (remhash original active)
-             (remhash original forward)
-             (when (equal (gethash facade-token reverse) original)
-               (remhash facade-token reverse))
-             (plist-put (copy-sequence params) :token facade-token))))))))
+           (let ((live (gethash original active)))
+             (when live (remhash original active))
+             (eglotx--unlink-progress-mapping backend original facade-token)
+             (when live
+               (plist-put (copy-sequence params) :token facade-token)))))))))
 
 (defun eglotx--work-done-progress-value-p (value kind)
   "Return whether VALUE is a valid WorkDoneProgress payload of KIND."
@@ -5665,68 +5668,108 @@ Unknown, malformed, late, and out-of-order notifications are consumed."
            ("end" (optional-string-p :message))
            (_ nil)))))
 
-(defun eglotx--diagnostic-source (backend diagnostic)
-  "Return a copy of DIAGNOSTIC attributed to BACKEND."
-  (let* ((copy (copy-sequence diagnostic))
-         (source (plist-get copy :source))
-         (name (eglotx--backend-name backend)))
-    (plist-put copy :source (if (and source (not (string-empty-p source)))
-                                (format "%s/%s" name source)
-                              name))))
+(defun eglotx--valid-position (pos)
+  "Validate LSP Position POS and return (LINE . COLUMN), or nil."
+  (let ((len (and (consp pos) (proper-list-p pos))))
+    (when (and len (zerop (logand len 1)))
+      (let ((tail pos)
+            (line eglotx--missing-value)
+            (col eglotx--missing-value)
+            (ok t))
+        (while (and ok tail)
+          (let ((k (car tail)) (v (cadr tail)))
+            (if (not (keywordp k))
+                (setq ok nil)
+              (cond
+               ((and (eq k :line) (eq line eglotx--missing-value)) (setq line v))
+               ((and (eq k :character) (eq col eglotx--missing-value)) (setq col v)))))
+          (setq tail (cddr tail)))
+        (when (and ok (integerp line) (>= line 0) (integerp col) (>= col 0))
+          (cons line col))))))
+
+(defun eglotx--validate-range-fields (value name field)
+  "Validate LSP Range VALUE for symbol NAME FIELD and return [sl sc el ec]."
+  (let ((len (and (consp value) (proper-list-p value)))
+        (err (lambda ()
+               (signal 'eglotx-error
+                       (list (format "Symbol %S has malformed or reversed %s"
+                                     name field))))))
+    (unless (and len (zerop (logand len 1))) (funcall err))
+    (let ((tail value)
+          (start eglotx--missing-value)
+          (end eglotx--missing-value))
+      (while tail
+        (let ((k (car tail)) (v (cadr tail)))
+          (unless (keywordp k) (funcall err))
+          (cond
+           ((and (eq k :start) (eq start eglotx--missing-value)) (setq start v))
+           ((and (eq k :end) (eq end eglotx--missing-value)) (setq end v))))
+        (setq tail (cddr tail)))
+      (let* ((sp (eglotx--valid-position start))
+             (ep (eglotx--valid-position end))
+             (sl (car sp)) (sc (cdr sp))
+             (el (car ep)) (ec (cdr ep)))
+        (unless (and sp ep (or (< sl el) (and (= sl el) (<= sc ec))))
+          (funcall err))
+        (vector sl sc el ec)))))
 
 (defun eglotx--position-p (value)
   "Return non-nil when VALUE is a structurally valid LSP Position."
-  (and (eglotx--json-object-p value)
-       (plist-member value :line)
-       (plist-member value :character)
-       (integerp (plist-get value :line))
-       (>= (plist-get value :line) 0)
-       (integerp (plist-get value :character))
-       (>= (plist-get value :character) 0)))
+  (and (eglotx--valid-position value) t))
 
 (defun eglotx--range-p (value)
   "Return non-nil when VALUE is a structurally valid LSP Range."
   (and (eglotx--json-object-p value)
-       (eglotx--position-p (plist-get value :start))
-       (eglotx--position-p (plist-get value :end))))
-
-(defun eglotx--position-before-or-equal-p (left right)
-  "Return non-nil when valid LSP positions LEFT and RIGHT are ordered."
-  (let ((left-line (plist-get left :line))
-        (right-line (plist-get right :line)))
-    (or (< left-line right-line)
-        (and (= left-line right-line)
-             (<= (plist-get left :character)
-                 (plist-get right :character))))))
-
-(defun eglotx--validate-symbol-range (range name field)
-  "Validate symbol NAME's RANGE in FIELD without changing it."
-  (unless (and (eglotx--range-p range)
-               (eglotx--position-before-or-equal-p
-                (plist-get range :start) (plist-get range :end)))
-    (signal 'eglotx-error
-            (list (format "Symbol %S has malformed or reversed %s" name field)))))
+       (eglotx--valid-position (plist-get value :start))
+       (eglotx--valid-position (plist-get value :end))
+       t))
 
 (defun eglotx--validate-document-symbol (symbol)
   "Validate one SYMBOL without mutation and return its child array."
   (unless (eglotx--json-object-p symbol)
     (signal 'eglotx-error '("Malformed document-symbol object")))
-  (let ((name (plist-get symbol :name)))
-    (if (plist-member symbol :location)
-        (eglotx--validate-symbol-range
-         (plist-get (plist-get symbol :location) :range) name "location.range")
-      (let ((range (plist-get symbol :range))
-            (selection (plist-get symbol :selectionRange))
-            (children (plist-get symbol :children)))
-        (eglotx--validate-symbol-range range name "range")
-        (eglotx--validate-symbol-range selection name "selectionRange")
-        (unless (and
-                 (eglotx--position-before-or-equal-p
-                  (plist-get range :start) (plist-get selection :start))
-                 (eglotx--position-before-or-equal-p
-                  (plist-get selection :end) (plist-get range :end)))
-          (signal 'eglotx-error
-                  (list (format "Symbol %S selectionRange is outside range" name))))
+  (let ((tail symbol)
+        (name nil)
+        (has-location nil)
+        (location nil)
+        (range nil)
+        (selection nil)
+        (children nil)
+        (seen-name nil) (seen-loc nil) (seen-range nil)
+        (seen-sel nil) (seen-children nil))
+    (while tail
+      (let ((k (car tail))
+            (v (cadr tail)))
+        (cond
+         ((and (eq k :name) (not seen-name)) (setq name v seen-name t))
+         ((and (eq k :location) (not seen-loc))
+          (setq has-location t location v seen-loc t))
+         ((and (eq k :range) (not seen-range)) (setq range v seen-range t))
+         ((and (eq k :selectionRange) (not seen-sel))
+          (setq selection v seen-sel t))
+         ((and (eq k :children) (not seen-children))
+          (setq children v seen-children t))))
+      (setq tail (cddr tail)))
+    (if has-location
+        (progn
+          (unless (eglotx--json-object-p location)
+            (signal 'eglotx-error
+                    (list (format "Symbol %S has malformed or reversed location.range"
+                                  name))))
+          (eglotx--validate-range-fields
+           (plist-get location :range) name "location.range")
+          nil)
+      (let ((rv (eglotx--validate-range-fields range name "range"))
+            (sv (eglotx--validate-range-fields selection name "selectionRange")))
+        (let ((rl0 (aref rv 0)) (rc0 (aref rv 1))
+              (rl1 (aref rv 2)) (rc1 (aref rv 3))
+              (sl0 (aref sv 0)) (sc0 (aref sv 1))
+              (sl1 (aref sv 2)) (sc1 (aref sv 3)))
+          (unless (and (or (< rl0 sl0) (and (= rl0 sl0) (<= rc0 sc0)))
+                       (or (< sl1 rl1) (and (= sl1 rl1) (<= sc1 rc1))))
+            (signal 'eglotx-error
+                    (list (format "Symbol %S selectionRange is outside range"
+                                  name)))))
         (unless (or (null children) (vectorp children))
           (signal 'eglotx-error '("Document-symbol children must be an array")))
         children))))
@@ -5743,19 +5786,21 @@ The cursor owns its frames, while PAYLOAD and its child arrays stay untouched."
   "Advance WALKER by at most `eglotx-symbol-chunk-size' traversal steps.
 Return non-nil when validation is complete.  Array entry and exit are bounded
 as well as symbol visits, including unwinding a deeply nested hierarchy."
-  (let ((remaining eglotx-symbol-chunk-size))
-    (while (and (> remaining 0) (eglotx--symbol-walker-frames walker))
-      (let* ((frame (car (eglotx--symbol-walker-frames walker)))
+  (let ((remaining eglotx-symbol-chunk-size)
+        (frames (eglotx--symbol-walker-frames walker)))
+    (while (and (> remaining 0) frames)
+      (let* ((frame (car frames))
              (array (car frame))
              (index (cdr frame)))
         (if (= index (length array))
-            (pop (eglotx--symbol-walker-frames walker))
+            (pop frames)
           (setcdr frame (1+ index))
           (when-let* ((children (eglotx--validate-document-symbol (aref array index)))
                       ((> (length children) 0)))
-            (push (cons children 0) (eglotx--symbol-walker-frames walker)))))
-      (cl-decf remaining)))
-  (null (eglotx--symbol-walker-frames walker)))
+            (push (cons children 0) frames))))
+      (cl-decf remaining))
+    (setf (eglotx--symbol-walker-frames walker) frames)
+    (null frames)))
 
 (defun eglotx--validate-document-symbols (payload)
   "Validate document-symbol PAYLOAD synchronously without mutation.
@@ -5823,20 +5868,83 @@ cannot invalidate the preceding valid snapshot or leak partially tagged data."
 
 (defun eglotx--tag-diagnostics (server backend diagnostics uri)
   "Attribute and stash DIAGNOSTICS from BACKEND for URI in SERVER."
-  (vconcat
-   (cl-loop for diagnostic across diagnostics
-            for owned = (eglotx--tag-owned-object
-                         server backend diagnostic 'diagnostic uri nil)
-            collect (eglotx--diagnostic-source backend owned))))
+  (unless (vectorp diagnostics)
+    (setq diagnostics (vconcat diagnostics)))
+  (let* ((count (length diagnostics))
+         (out (make-vector count nil)))
+    (when (> count 0)
+      (let* ((owners (eglotx--owners server))
+             (ledger (eglotx--backend-ledger backend 'owner))
+             (ledger-nodes (eglotx--dll-nodes ledger))
+             (document (eglotx--document-for-uri server uri))
+             (generation (and document (eglotx--document-generation document)))
+             (cache (if document
+                        (eglotx--document-token-cache document)
+                      (eglotx--orphan-owner-ring server)))
+             (cache-nodes (eglotx--dll-nodes cache))
+             (cache-limit (eglotx--owner-cache-limit cache))
+             (prefix (or (eglotx--data-token-prefix server)
+                         (concat "eglotx:" (eglotx--session-id server) ":data:")))
+             (bname (eglotx--backend-name backend))
+             (last-raw eglotx--missing-value)
+             (last-src nil))
+        (dotimes (idx count)
+          (let ((diag (aref diagnostics idx)))
+            (if (or (null diag) (not (listp diag)))
+                (aset out idx diag)
+              (let ((tail diag)
+                    (data-present nil) (data-val nil)
+                    (src-present nil) (src-val nil)
+                    (copied-rev nil))
+                (while tail
+                  (let ((k (car tail)) (v (cadr tail)))
+                    (cond
+                     ((eq k :data)
+                      (unless data-present (setq data-present t data-val v)))
+                     ((eq k :source)
+                      (unless src-present (setq src-present t src-val v)))
+                     (t (push k copied-rev) (push v copied-rev))))
+                  (setq tail (cddr tail)))
+                (let* ((token (format "%s%d" prefix
+                                      (cl-incf (eglotx--next-token server))))
+                       (attributed
+                        (if (and src-val (not (string-empty-p src-val)))
+                            (if (equal src-val last-raw) last-src
+                              (setq last-raw src-val
+                                    last-src (concat bname "/" src-val)))
+                          bname))
+                       (owner (eglotx--owner-create
+                               :backend backend :kind 'diagnostic
+                               :data (and data-present data-val)
+                               :data-present-p data-present
+                               :source (and src-present src-val)
+                               :source-present-p src-present
+                               :uri uri :generation generation
+                               :container cache))
+                       (lnode (eglotx--ledger-node-create :key token)))
+                  (puthash token owner owners)
+                  (eglotx--dll-push-back ledger lnode)
+                  (puthash token lnode ledger-nodes)
+                  (when (and cache-limit
+                             (>= (eglotx--owner-cache-count cache) cache-limit))
+                    (let ((evicted (eglotx--owner-cache-node-token
+                                    (eglotx--dll-tail cache))))
+                      (eglotx--owner-cache-remove cache evicted)
+                      (eglotx--forget-owner-token server evicted)))
+                  (let ((cnode (eglotx--owner-cache-node-create :token token)))
+                    (eglotx--dll-push-front cache cnode)
+                    (puthash token cnode cache-nodes)
+                    (cl-incf (eglotx--owner-cache-count cache)))
+                  (push :data copied-rev)
+                  (push token copied-rev)
+                  (push :source copied-rev)
+                  (push attributed copied-rev)
+                  (aset out idx (nreverse copied-rev)))))))))
+    out))
 
 (defun eglotx--diagnostic-token-key (backend uri &optional modality)
   "Return snapshot key for BACKEND, URI, and diagnostic MODALITY."
   (list (eglotx--backend-id backend) uri (or modality 'push)))
-
-(defun eglotx--note-diagnostic-key (server key)
-  "Index SERVER diagnostic KEY under its owning backend."
-  (when-let* ((backend (eglotx--backend-by-id server (car key))))
-    (eglotx--ledger-add (eglotx--backend-ledger backend 'diagnostic) key)))
 
 (defun eglotx--forget-diagnostic-token-keys (server keys _document)
   "Release SERVER diagnostic tokens under KEYS.
@@ -5862,16 +5970,14 @@ Update DOCUMENT when present, selecting the snapshot by optional MODALITY."
 (defun eglotx--unlink-diagnostic-uri-node (server node &optional remove-p)
   "Detach NODE from SERVER's diagnostic URI LRU.
 When REMOVE-P is non-nil, also remove its URI lookup entry."
-  (let ((previous (eglotx--diagnostic-uri-node-previous node))
-        (next (eglotx--diagnostic-uri-node-next node)))
-    (if previous
-        (setf (eglotx--diagnostic-uri-node-next previous) next)
+  (let ((previous (eglotx--dll-node-previous node))
+        (next (eglotx--dll-node-next node)))
+    (if previous (setf (eglotx--dll-node-next previous) next)
       (setf (eglotx--diagnostic-uri-head server) next))
-    (if next
-        (setf (eglotx--diagnostic-uri-node-previous next) previous)
+    (if next (setf (eglotx--dll-node-previous next) previous)
       (setf (eglotx--diagnostic-uri-tail server) previous))
-    (setf (eglotx--diagnostic-uri-node-previous node) nil
-          (eglotx--diagnostic-uri-node-next node) nil)
+    (setf (eglotx--dll-node-previous node) nil
+          (eglotx--dll-node-next node) nil)
     (when remove-p
       (remhash (eglotx--diagnostic-uri-node-uri node)
                (eglotx--diagnostic-uri-nodes server)))))
@@ -5884,26 +5990,32 @@ When REMOVE-P is non-nil, also remove its URI lookup entry."
       (eglotx--unlink-diagnostic-uri-node server node t)
       node)))
 
+(defun eglotx--prune-eglot-list-only-diagnostics (server uris &optional any-p)
+  "Remove SERVER's exact unopened URIS entries from Eglot/Flymake state."
+  (when (and uris (boundp 'flymake-list-only-diagnostics)
+             flymake-list-only-diagnostics)
+    (let ((single (and (stringp uris) uris))
+          (targets (unless (stringp uris) (make-hash-table :test #'equal))))
+      (if single
+          (setq single (when-let* ((p (eglotx--uri-to-path server single)))
+                         (expand-file-name p)))
+        (dolist (uri uris)
+          (when-let* ((p (eglotx--uri-to-path server uri)))
+            (puthash (expand-file-name p) t targets))))
+      (when (if targets (> (hash-table-count targets) 0) single)
+        (setq flymake-list-only-diagnostics
+              (cl-delete-if
+               (lambda (entry)
+                 (let ((key (car-safe entry)))
+                   (and (or any-p (null (cdr-safe entry)))
+                        (stringp key)
+                        (eq server (get-text-property 0 'eglot--server key))
+                        (if single (equal single key) (gethash key targets)))))
+               flymake-list-only-diagnostics))))))
+
 (defun eglotx--prune-eglot-list-only-diagnostic (server uri &optional any-p)
-  "Remove SERVER's exact unopened URI entry from Eglot/Flymake state.
-Normally remove only an empty retraction cell.  ANY-P also removes a visible
-cell after Eglot has transferred it into a newly opened buffer."
-  (when (boundp 'flymake-list-only-diagnostics)
-    (when-let* ((path
-                 (ignore-errors
-                   (expand-file-name (eglot-uri-to-path uri)))))
-      ;; Eglot's unopened push handler uses `alist-get' with REMOVE=nil, so an
-      ;; empty retraction otherwise leaves one permanent (PATH . nil) cell.
-      (setq flymake-list-only-diagnostics
-            (cl-delete-if
-             (lambda (entry)
-               (let ((key (car-safe entry)))
-                 (and (or any-p (null (cdr-safe entry)))
-                      (stringp key)
-                      (equal path (substring-no-properties key))
-                      (eq server
-                          (get-text-property 0 'eglot--server key)))))
-             flymake-list-only-diagnostics)))))
+  "Remove SERVER's exact unopened URI entry from Eglot/Flymake state."
+  (eglotx--prune-eglot-list-only-diagnostics server uri any-p))
 
 (defun eglotx--evict-unopened-diagnostic-uri (server node)
   "Evict NODE and retract its visible diagnostics from SERVER's client."
@@ -5937,25 +6049,21 @@ Open documents are removed from this memory-bound ledger."
         (eglotx--remove-diagnostic-uri-node server canonical)
       (let* ((nodes (eglotx--diagnostic-uri-nodes server))
              (node (gethash canonical nodes)))
-        (if node
-            (unless (eq node (eglotx--diagnostic-uri-head server))
-              (eglotx--unlink-diagnostic-uri-node server node)
-              (let ((head (eglotx--diagnostic-uri-head server)))
-                (setf (eglotx--diagnostic-uri-node-next node) head)
-                (when head
-                  (setf (eglotx--diagnostic-uri-node-previous head) node))
-                (setf (eglotx--diagnostic-uri-head server) node)
-                (unless (eglotx--diagnostic-uri-tail server)
-                  (setf (eglotx--diagnostic-uri-tail server) node))))
-          (setq node (eglotx--diagnostic-uri-node-create :uri canonical))
-          (let ((head (eglotx--diagnostic-uri-head server)))
-            (setf (eglotx--diagnostic-uri-node-next node) head)
-            (when head
-              (setf (eglotx--diagnostic-uri-node-previous head) node))
-            (setf (eglotx--diagnostic-uri-head server) node)
-            (unless (eglotx--diagnostic-uri-tail server)
-              (setf (eglotx--diagnostic-uri-tail server) node)))
-          (puthash canonical node nodes))
+        (let* ((head (eglotx--diagnostic-uri-head server))
+               (insert-p (or (null node) (not (eq node head)))))
+          (unless node
+            (setq node (eglotx--diagnostic-uri-node-create :uri canonical))
+            (puthash canonical node nodes))
+          (when insert-p
+            (when (or (eglotx--dll-node-previous node)
+                      (eglotx--dll-node-next node))
+              (eglotx--unlink-diagnostic-uri-node server node))
+            (let ((cur-head (eglotx--diagnostic-uri-head server)))
+              (setf (eglotx--dll-node-next node) cur-head)
+              (when cur-head (setf (eglotx--dll-node-previous cur-head) node))
+              (setf (eglotx--diagnostic-uri-head server) node)
+              (unless (eglotx--diagnostic-uri-tail server)
+                (setf (eglotx--diagnostic-uri-tail server) node)))))
         (while (> (hash-table-count nodes)
                   eglotx-unopened-diagnostic-uri-limit)
           (eglotx--evict-unopened-diagnostic-uri
@@ -5988,7 +6096,8 @@ Return the removed unopened-URI node, if any."
 (defun eglotx--store-diagnostic-snapshot
     (server key diagnostics &optional version)
   "Store non-empty DIAGNOSTICS under KEY and remember numeric VERSION."
-  (eglotx--note-diagnostic-key server key)
+  (when-let* ((backend (eglotx--backend-by-id server (car key))))
+    (eglotx--ledger-add (eglotx--backend-ledger backend 'diagnostic) key))
   (eglotx--touch-unopened-diagnostic-uri server (cadr key))
   (if (> (length diagnostics) 0)
       (puthash key diagnostics (eglotx--diagnostic-snapshots server))
@@ -6026,33 +6135,36 @@ Use optional MODALITY to distinguish independent diagnostic snapshots."
 
 (defun eglotx--aggregate-uri-diagnostics (server uri)
   "Return SERVER push diagnostic snapshots for URI in stable order."
-  (let ((remaining eglotx-max-diagnostics) result)
-    (cl-labels
-        ((append-snapshot
-          (key)
-          (when (or (null remaining) (> remaining 0))
-            (when-let* ((items
-                         (gethash key
-                                  (eglotx--diagnostic-snapshots server))))
-              (let ((part (if remaining (seq-take items remaining) items)))
-                (setq result (nconc result (append part nil)))
-                (when remaining
-                  (cl-decf remaining (length part))))))))
-      (dolist (backend (eglotx--backends server))
-        ;; A backend negotiated for pull diagnostics does not contribute its
-        ;; ordinary publishDiagnostics snapshot.
+  (let ((remaining eglotx-max-diagnostics)
+        chunks)
+    (dolist (backend (eglotx--backends server))
+      ;; A backend negotiated for pull diagnostics does not contribute its
+      ;; ordinary publishDiagnostics snapshot.
+      (when (or (null remaining) (> remaining 0))
         (unless (eglotx--backend-pull-diagnostics-p
                  backend server (list :textDocument (list :uri uri)))
-          (funcall #'append-snapshot
-                   (eglotx--diagnostic-token-key backend uri))))
-      (vconcat result))))
+          (when-let* ((items
+                       (gethash (eglotx--diagnostic-token-key backend uri)
+                                (eglotx--diagnostic-snapshots server))))
+            (let ((part (if (and remaining (> (length items) remaining))
+                            (seq-subseq items 0 remaining)
+                          items)))
+              (push part chunks)
+              (when remaining
+                (cl-decf remaining (length part))))))))
+    (apply #'vconcat (nreverse chunks))))
 
 (defun eglotx--backend-pull-diagnostics-p (backend &optional server params)
   "Return whether BACKEND owns pull diagnostics for SERVER and PARAMS."
   (and
    (or (null server)
-       (eglotx--backend-accepts-params-p
-        server backend :textDocument/diagnostic params))
+       (and (or (null (eglot--capabilities server))
+                (eglotx--truthy-p
+                 (plist-get (eglot--capabilities server) :diagnosticProvider)))
+            (eglotx--backend-static-selector-matches-p
+             server backend :diagnosticProvider params)
+            (eglotx--backend-accepts-params-p
+             server backend :textDocument/diagnostic params)))
    (eglotx--backend-allows-p backend :textDocument/diagnostic)
    (let ((capabilities (eglotx--backend-capabilities backend)))
      (and (plist-member capabilities :diagnosticProvider)
@@ -6131,16 +6243,13 @@ ID is not available to the facade."
          backend (eglotx--document-language-id document)))))
 
 (defun eglotx--publish-diagnostics
-    (server backend params &optional defer-aggregate-p validated-p)
+    (server backend params &optional defer-aggregate-p)
   "Handle diagnostic PARAMS from BACKEND through SERVER.
-DEFER-AGGREGATE-P updates state but lets a caller coalesce client dispatch.
-VALIDATED-P means the queue already validated the complete wire payload."
+DEFER-AGGREGATE-P updates state but lets a caller coalesce client dispatch."
   (setq params (eglotx--normalize-diagnostic-params server params))
   (when (eglotx--backend-diagnostic-language-p server backend params)
     (let* ((wire-diagnostics
-            (if validated-p
-                (plist-get params :diagnostics)
-              (eglotx--validate-publish-diagnostics-params params)))
+            (eglotx--validate-publish-diagnostics-params params))
            (uri (plist-get params :uri))
            (document (eglotx--document-for-uri server uri))
            (version-present (plist-member params :version))
@@ -6153,9 +6262,7 @@ VALIDATED-P means the queue already validated the complete wire payload."
                        (eglotx--diagnostic-publication-stale-p
                         server key version)))
         (let ((raw-diagnostics
-               (if validated-p
-                   wire-diagnostics
-                 (eglotx--validate-diagnostics wire-diagnostics))))
+               (eglotx--validate-diagnostics wire-diagnostics)))
           (eglotx--forget-diagnostic-tokens server backend uri document)
           (let* ((diagnostics (eglotx--tag-diagnostics
                                server backend raw-diagnostics uri))
@@ -6205,112 +6312,92 @@ VALIDATED-P means the queue already validated the complete wire payload."
      (let ((remaining eglotx-diagnostic-chunk-size)
            (pending (eglotx--diagnostic-batch-table batch))
            (latest-by-uri
-            (eglotx--diagnostic-batch-latest-by-uri batch))
-           completed)
+            (eglotx--diagnostic-batch-latest-by-uri batch)))
        (unwind-protect
-           (progn
-             (while (and (> remaining 0)
-                         (eglotx--diagnostic-batch-order batch))
-               (let* ((key (pop (eglotx--diagnostic-batch-order batch)))
-                 (entry (gethash key pending)))
-                 (remhash key pending)
-                 (when entry
-                   (let* ((backend
-                           (eglotx--diagnostic-publication-backend entry))
-                          (params
-                           (eglotx--diagnostic-publication-params entry))
-                          (queued-document
-                           (eglotx--diagnostic-publication-document entry))
-                          (queued-generation
-                           (eglotx--diagnostic-publication-generation entry))
-                          (queued-epoch
-                           (eglotx--diagnostic-publication-mutation-epoch
-                            entry))
-                          (validated-p
-                           (eglotx--diagnostic-publication-validated-p entry))
-                          (uri (plist-get params :uri))
-                          (current-document
-                           (eglotx--document-for-uri server uri))
-                          (current-generation
-                           (and current-document
-                                (eglotx--document-generation
-                                 current-document)))
-                          (exact-lifecycle-p
-                           (and
-                            (eq queued-document current-document)
-                            (equal
-                             queued-epoch
-                             (gethash
-                              uri
-                              (eglotx--document-mutation-epochs server)))
-                            (or (null queued-document)
-                                (= queued-generation current-generation)))))
-                     ;; didOpen/didChange/didClose invalidate publications
-                     ;; queued against an older document identity.
-                     (when (and
-                            (memq (eglotx--backend-state backend)
-                                  '(running ready))
-                            exact-lifecycle-p)
-                       ;; Ordinary child faults are isolated per publication.
-                       ;; The outer unwind below preserves the remaining queue
-                       ;; across every other kind of non-local exit.
-                       (condition-case err
-                           (if (eglotx--stream-diagnostics-for-uri-p
-                                server uri)
-                               (eglotx--publish-diagnostics
-                                server backend params nil validated-p)
-                             (when-let* ((copy
-                                          (eglotx--publish-diagnostics
-                                           server backend params t
-                                           validated-p)))
-                               (unless (gethash uri latest-by-uri)
-                                 (push
-                                  uri
-                                  (eglotx--diagnostic-batch-uri-order batch)))
-                               (puthash uri copy latest-by-uri)))
-                         (error
-                          (display-warning
-                           'eglotx
-                           (format
-                            "Ignoring malformed diagnostics from %s: %s"
-                            (eglotx--backend-name backend)
-                            (error-message-string err))
-                           :warning))))))
-                 (cl-decf remaining)))
-             (setq completed t))
-         (unless completed
-           (eglotx--continue-diagnostic-collect server batch)))
-       (when completed
+           (while (and (> remaining 0)
+                       (eglotx--diagnostic-batch-order batch))
+             (let* ((key (pop (eglotx--diagnostic-batch-order batch)))
+                    (entry (gethash key pending)))
+               (remhash key pending)
+               (when entry
+                 (let* ((backend
+                         (eglotx--diagnostic-publication-backend entry))
+                        (params
+                         (eglotx--diagnostic-publication-params entry))
+                        (queued-document
+                         (eglotx--diagnostic-publication-document entry))
+                        (queued-generation
+                         (eglotx--diagnostic-publication-generation entry))
+                        (queued-epoch
+                         (eglotx--diagnostic-publication-mutation-epoch
+                          entry))
+                        (uri (plist-get params :uri))
+                        (current-document
+                         (eglotx--document-for-uri server uri))
+                        (current-generation
+                         (and current-document
+                              (eglotx--document-generation
+                               current-document)))
+                        (exact-lifecycle-p
+                         (and
+                          (eq queued-document current-document)
+                          (equal
+                           queued-epoch
+                           (gethash
+                            uri
+                            (eglotx--document-mutation-epochs server)))
+                          (or (null queued-document)
+                              (= queued-generation current-generation)))))
+                   ;; didOpen/didChange/didClose invalidate publications
+                   ;; queued against an older document identity.
+                   (when (and
+                          (memq (eglotx--backend-state backend)
+                                '(running ready))
+                          exact-lifecycle-p)
+                     ;; Ordinary child faults are isolated per publication.
+                     ;; The outer unwind below preserves the remaining queue
+                     ;; across every other kind of non-local exit.
+                     (condition-case err
+                         (if (eglotx--stream-diagnostics-for-uri-p
+                              server uri)
+                             (eglotx--publish-diagnostics
+                              server backend params nil)
+                           (when-let* ((copy
+                                        (eglotx--publish-diagnostics
+                                         server backend params t)))
+                             (unless (gethash uri latest-by-uri)
+                               (push
+                                uri
+                                (eglotx--diagnostic-batch-uri-order batch)))
+                             (puthash uri copy latest-by-uri)))
+                       (error
+                        (display-warning
+                         'eglotx
+                         (format
+                          "Ignoring malformed diagnostics from %s: %s"
+                          (eglotx--backend-name backend)
+                          (error-message-string err))
+                         :warning))))))
+               (cl-decf remaining)))
          (eglotx--continue-diagnostic-collect server batch))))
     ('dispatch
      (let ((remaining eglotx-diagnostic-chunk-size)
-           (latest-by-uri
-            (eglotx--diagnostic-batch-latest-by-uri batch))
-           completed)
+           (latest-by-uri (eglotx--diagnostic-batch-latest-by-uri batch)))
        (unwind-protect
-           (progn
-             (while (and (> remaining 0)
-                         (eglotx--diagnostic-batch-order batch))
-               (let ((uri (pop (eglotx--diagnostic-batch-order batch))))
-                 (when-let* ((params (gethash uri latest-by-uri)))
-                   (remhash uri latest-by-uri)
-                   (condition-case err
-                       (eglotx--dispatch-aggregate-diagnostics server params)
-                     (error
-                      (display-warning
-                       'eglotx
-                       (format "Could not publish diagnostics for %s: %s"
-                               uri (error-message-string err))
-                       :warning)))))
-               (cl-decf remaining))
-             (setq completed t))
-         ;; A quit/throw from client code must not strand later URIs behind
-         ;; this notification barrier.
-         (when (and (not completed)
-                    (eglotx--diagnostic-batch-order batch))
-           (eglotx--enqueue-yielding-urgent-work
-            server #'eglotx--flush-pending-diagnostics server batch)))
-       (when completed
+           (while (and (> remaining 0)
+                       (eglotx--diagnostic-batch-order batch))
+             (let ((uri (pop (eglotx--diagnostic-batch-order batch))))
+               (when-let* ((params (gethash uri latest-by-uri)))
+                 (remhash uri latest-by-uri)
+                 (condition-case err
+                     (eglotx--dispatch-aggregate-diagnostics server params)
+                   (error
+                    (display-warning
+                     'eglotx
+                     (format "Could not publish diagnostics for %s: %s"
+                             uri (error-message-string err))
+                     :warning)))))
+             (cl-decf remaining))
          (if (eglotx--diagnostic-batch-order batch)
              (eglotx--enqueue-yielding-urgent-work
               server #'eglotx--flush-pending-diagnostics server batch)
@@ -6386,7 +6473,13 @@ VALIDATED-P means the queue already validated the complete wire payload."
                   server facade-method transformed)))
       ((or :window/logMessage :window/showMessage)
        (funcall (jsonrpc--notification-dispatcher server)
-                server facade-method (eglotx--prefix-message backend params)))
+                server facade-method
+                (if (and eglotx-prefix-server-messages
+                         (stringp (plist-get params :message)))
+                    (plist-put (copy-sequence params) :message
+                               (format "[%s] %s" (eglotx--backend-name backend)
+                                       (plist-get params :message)))
+                  params)))
       (_
        (funcall (jsonrpc--notification-dispatcher server)
                 server facade-method params)))))
@@ -6468,79 +6561,46 @@ event-loop queue."
 
 (defun eglotx--stable-union (&rest sequences)
   "Return an equal-tested stable union of SEQUENCES as a vector."
-  (let (result)
+  (let ((seen (make-hash-table :test #'equal))
+        result)
     (dolist (sequence sequences)
       (dolist (item (eglotx--sequence-list sequence))
-        (unless (member item result)
-          (setq result (nconc result (list item))))))
-    (vconcat result)))
+        (unless (gethash item seen)
+          (puthash item t seen)
+          (push item result))))
+    (vconcat (nreverse result))))
 
 (defun eglotx--truthy-p (value)
   "Return non-nil for a truthy LSP VALUE."
   (not (eglotx--json-false-p value)))
 
-(defun eglotx--normalize-provider-value (value)
-  "Preserve a present empty provider VALUE with an internal marker."
-  (if (null value) eglotx--empty-provider value))
-
-(defun eglotx--denormalize-provider-value (value)
-  "Turn an internal empty provider VALUE back into its nil JSON object."
-  (if (eq value eglotx--empty-provider) nil value))
-
 (defun eglotx--first-truthy (values)
   "Return the first truthy member of VALUES."
   (cl-find-if #'eglotx--truthy-p values))
 
-(defun eglotx--provider-object (pairs)
-  "Return a copy of the first object-valued provider in PAIRS."
-  (when-let* ((pair (cl-find-if (lambda (entry)
-                                  (eglotx--json-object-p (cdr entry)))
-                                pairs)))
-    (copy-tree (cdr pair))))
-
-(defun eglotx--merge-trigger-provider (pairs)
-  "Merge completion or signature-help provider PAIRS."
-  (let ((result (or (eglotx--provider-object pairs) nil))
+(defun eglotx--merge-resolving-provider (pairs &optional union-fields)
+  "Merge resolving provider PAIRS, optionally combining UNION-FIELDS."
+  (let ((result (when-let* ((pair (cl-find-if
+                                   (lambda (entry)
+                                     (eglotx--json-object-p (cdr entry)))
+                                   pairs)))
+                  (copy-tree (cdr pair))))
         (values (mapcar #'cdr pairs)))
     (if (null result)
         (eglotx--first-truthy values)
-      (dolist (field '(:triggerCharacters :retriggerCharacters
-                       :allCommitCharacters))
-        (let ((arrays
-               (cl-loop for (_backend . value) in pairs
-                        when (listp value)
-                        collect (plist-get value field))))
+      (when (seq-some (lambda (value)
+                        (and (listp value)
+                             (eglotx--truthy-p
+                              (plist-get value :resolveProvider))))
+                      values)
+        (setq result (plist-put result :resolveProvider t)))
+      (dolist (field (if (listp union-fields) union-fields (list union-fields)))
+        (let ((arrays (cl-loop for (_backend . value) in pairs
+                               when (listp value)
+                               collect (plist-get value field))))
           (when (seq-some #'identity arrays)
             (setq result
                   (plist-put result field
-                             (apply #'eglotx--stable-union arrays))))))
-      (when (seq-some (lambda (value)
-                        (and (listp value)
-                             (eglotx--truthy-p
-                              (plist-get value :resolveProvider))))
-                      values)
-        (setq result (plist-put result :resolveProvider t)))
-      result)))
-
-(defun eglotx--merge-resolving-provider (pairs &optional union-field)
-  "Merge resolving provider PAIRS, optionally combining UNION-FIELD."
-  (let ((result (or (eglotx--provider-object pairs) nil))
-        (values (mapcar #'cdr pairs)))
-    (if (null result)
-        (eglotx--first-truthy values)
-      (when (seq-some (lambda (value)
-                        (and (listp value)
-                             (eglotx--truthy-p
-                              (plist-get value :resolveProvider))))
-                      values)
-        (setq result (plist-put result :resolveProvider t)))
-      (when union-field
-        (let ((arrays (cl-loop for (_backend . value) in pairs
-                               when (listp value)
-                               collect (plist-get value union-field))))
-          (when (seq-some #'identity arrays)
-            (setq result
-                  (plist-put result union-field
                              (apply #'eglotx--stable-union arrays))))))
       result)))
 
@@ -6548,6 +6608,7 @@ event-loop queue."
   "Merge CodeActionProvider PAIRS and namespace documentation via SERVER."
   (let ((result
          (eglotx--merge-resolving-provider pairs :codeActionKinds))
+        (doc-seen (make-hash-table :test #'equal))
         documentation-present-p documentation)
     (dolist (pair pairs)
       (let ((backend (car pair))
@@ -6555,14 +6616,11 @@ event-loop queue."
         (when (and (listp provider)
                    (plist-member provider :documentation))
           (setq documentation-present-p t)
-          (dolist (item
-                   (append
-                    (eglotx--tag-code-action-documentation
-                     server backend (plist-get provider :documentation))
-                    nil))
-            (unless (member item documentation)
-              (setq documentation
-                    (nconc documentation (list item))))))))
+          (seq-doseq (item (eglotx--tag-code-action-documentation
+                            server backend (plist-get provider :documentation)))
+            (unless (gethash item doc-seen)
+              (puthash item t doc-seen)
+              (push item documentation))))))
     (if (not (listp result))
         result
       ;; `eglotx--merge-resolving-provider' starts from the first provider
@@ -6570,7 +6628,7 @@ event-loop queue."
       ;; when every documentation contribution is empty.
       (setq result (eglotx--plist-delete result :documentation))
       (if documentation-present-p
-          (plist-put result :documentation (vconcat documentation))
+          (plist-put result :documentation (vconcat (nreverse documentation)))
         result))))
 
 (defun eglotx--merge-diagnostic-provider (server pairs)
@@ -6599,8 +6657,8 @@ event-loop queue."
 
 (defun eglotx--merge-execute-command-provider (server pairs)
   "Merge execute-command provider PAIRS and index owners in SERVER."
-  (let (commands)
-    (clrhash (eglotx--command-providers server))
+  (let ((seen (make-hash-table :test #'equal))
+        commands)
     (dolist (pair pairs)
       (let ((backend (car pair))
             (provider (cdr pair)))
@@ -6609,9 +6667,10 @@ event-loop queue."
                    (eglotx--sequence-list (plist-get provider :commands)))
             (let ((facade-command
                    (eglotx--command-token server backend command)))
-              (unless (member facade-command commands)
-                (setq commands (nconc commands (list facade-command)))))))))
-    (and commands (list :commands (vconcat commands)))))
+              (unless (gethash facade-command seen)
+                (puthash facade-command t seen)
+                (push facade-command commands)))))))
+    (and commands (list :commands (vconcat (nreverse commands))))))
 
 (defun eglotx--merged-text-sync (backends)
   "Return one facade text synchronization option for BACKENDS."
@@ -6658,121 +6717,106 @@ event-loop queue."
 
 (defun eglotx--capability-keys (backends)
   "Return stable union of capability keys advertised by BACKENDS."
-  (let (keys)
+  (let ((seen (make-hash-table :test #'eq))
+        keys)
     (dolist (backend backends)
-      (cl-loop for (key _value) on (eglotx--backend-capabilities backend)
-               by #'cddr
-               unless (memq key keys)
-               do (setq keys (nconc keys (list key)))))
-    keys))
+      (let ((tail (eglotx--backend-capabilities backend)))
+        (while tail
+          (let ((key (car tail)))
+            (unless (gethash key seen)
+              (puthash key t seen)
+              (push key keys)))
+          (setq tail (cddr tail)))))
+    (nreverse keys)))
 
 (defun eglotx--capability-primary-method (capability)
   "Return the primary request method represented by CAPABILITY."
-  (cl-loop for entry in eglotx--method-policies
-           for policy = (cdr entry)
-           when (and (eq (plist-get policy :capability) capability)
-                     (not (plist-get policy :resolve)))
-           return (car entry)))
+  (gethash capability eglotx--capability-primary-method-table))
+
+(defconst eglotx--composite-capability-methods
+  '((:colorProvider
+     :textDocument/documentColor :textDocument/colorPresentation)
+    (:callHierarchyProvider
+     :textDocument/prepareCallHierarchy
+     :callHierarchy/incomingCalls :callHierarchy/outgoingCalls)
+    (:typeHierarchyProvider
+     :textDocument/prepareTypeHierarchy
+     :typeHierarchy/supertypes :typeHierarchy/subtypes))
+  "Composite capabilities requiring all component methods to be allowed.")
 
 (defun eglotx--sanitize-capability-value (backend capability value)
   "Adjust CAPABILITY VALUE for BACKEND's explicit method restrictions."
-  (let ((copy (copy-tree value)))
-    ;; StaticRegistrationOptions IDs name registrations on the child
-    ;; connection.  Passing one through would let sibling IDs collide and
-    ;; would invite a later unregister request for state the Eglot-facing
-    ;; connection never registered.  Preserve all other provider options;
-    ;; diagnostic `:identifier', for example, has separate cursor semantics.
-    (when (and (memq capability eglotx--static-registration-capabilities)
-               (listp copy)
-               (plist-member copy :id))
-      (setq copy (eglotx--plist-delete copy :id)))
-    (when-let* (((listp copy))
-                (method (alist-get
-                         capability eglotx--document-selector-method-map)))
-      ;; A static RegistrationOptions shape may carry a document selector.
-      ;; Intersect it with the preset's
-      ;; language scope before it participates in routing or facade union.
-      (setq copy
-            (eglotx--restrict-document-selector
-             backend method copy)))
-    (when (listp copy)
-      (when-let* ((resolve-method
-                   (cl-loop for entry in eglotx--method-policies
-                            for policy = (cdr entry)
-                            when (and (eq (plist-get policy :capability)
-                                          capability)
-                                      (plist-get policy :resolve))
-                            return (car entry))))
-        (unless (eglotx--backend-allows-p backend resolve-method)
-          (setq copy (plist-put copy :resolveProvider :json-false))))
-      (pcase capability
-        (:workspace
-         (when-let* ((folders (plist-get copy :workspaceFolders))
-                     ((listp folders))
-                     ((not (eglotx--backend-allows-p
-                            backend :workspace/didChangeWorkspaceFolders))))
-           (setq copy
-                 (plist-put
-                  copy :workspaceFolders
-                  (plist-put (copy-sequence folders)
-                             :changeNotifications :json-false))))
-         (when-let* ((operations (plist-get copy :fileOperations))
-                     ((listp operations)))
-           (let ((filtered (copy-sequence operations)))
-             (dolist (entry eglotx--workspace-file-operation-methods)
-               (unless (eglotx--backend-allows-p backend (car entry))
-                 (setq filtered (eglotx--plist-delete filtered (cdr entry)))))
-             (setq copy
-                   (if filtered
-                       (plist-put copy :fileOperations filtered)
-                     (eglotx--plist-delete copy :fileOperations))))))
-        (:semanticTokensProvider
-         (unless (eglotx--backend-allows-p
-                  backend :textDocument/semanticTokens/full)
-           (setq copy (plist-put copy :full :json-false)))
-         (unless (eglotx--backend-allows-p
-                  backend :textDocument/semanticTokens/full/delta)
-           (when (and (plist-member copy :full)
-                      (listp (plist-get copy :full)))
-             (setq copy
-                   (plist-put
-                    copy :full
-                    (plist-put (copy-sequence (plist-get copy :full))
-                               :delta :json-false)))))
-         (unless (eglotx--backend-allows-p
-                  backend :textDocument/semanticTokens/range)
-           (setq copy (plist-put copy :range :json-false))))
-        (:renameProvider
-         (unless (eglotx--backend-allows-p
-                  backend :textDocument/prepareRename)
-           (setq copy (plist-put copy :prepareProvider :json-false))))))
-    (when (and (eq capability :colorProvider)
-               (not (cl-every
-                     (lambda (method)
-                       (eglotx--backend-allows-p backend method))
-                     '(:textDocument/documentColor
-                       :textDocument/colorPresentation))))
-      (setq copy :json-false))
-    (when (and (eq capability :callHierarchyProvider)
-               (not (cl-every
-                     (lambda (method)
-                       (eglotx--backend-allows-p backend method))
-                     '(:textDocument/prepareCallHierarchy
-                       :callHierarchy/incomingCalls
-                       :callHierarchy/outgoingCalls))))
-      (setq copy :json-false))
-    (when (and (eq capability :typeHierarchyProvider)
-               (not (cl-every
-                     (lambda (method)
-                       (eglotx--backend-allows-p backend method))
-                     '(:textDocument/prepareTypeHierarchy
-                       :typeHierarchy/supertypes
-                       :typeHierarchy/subtypes))))
-      (setq copy :json-false))
-    (when (and (eq capability :diagnosticProvider)
-               (listp copy))
-      (setq copy (plist-put copy :workspaceDiagnostics :json-false)))
-    copy))
+  (if (and (null (eglotx--backend-only backend))
+           (null (eglotx--backend-languages backend))
+           (or (not (listp value))
+               (and (not (plist-member value :id))
+                    (not (eq capability :diagnosticProvider)))))
+      value
+    (let ((copy value)
+          (copied-p nil))
+      (cl-flet* ((ensure-copy ()
+                   (when (and (not copied-p) (listp copy))
+                     (setq copy (copy-sequence copy) copied-p t)))
+                 (put-copy (key val)
+                   (ensure-copy)
+                   (setq copy (plist-put copy key val))))
+        (when (and (memq capability eglotx--static-registration-capabilities)
+                   (listp copy) (plist-member copy :id))
+          (setq copy (eglotx--plist-delete copy :id)
+                copied-p (or copied-p (not (eq copy value)))))
+        (when-let* (((listp copy))
+                    (method (alist-get capability
+                                       eglotx--document-selector-method-map)))
+          (setq copy (eglotx--restrict-document-selector backend method copy)))
+        (when (listp copy)
+          (when-let* ((resolve-method
+                       (gethash capability
+                                eglotx--capability-resolve-method-table))
+                      ((not (eglotx--backend-allows-p backend resolve-method))))
+            (put-copy :resolveProvider :json-false))
+          (pcase capability
+            (:workspace
+             (when-let* ((folders (plist-get copy :workspaceFolders))
+                         ((listp folders))
+                         ((not (eglotx--backend-allows-p
+                                backend :workspace/didChangeWorkspaceFolders))))
+               (put-copy :workspaceFolders
+                         (plist-put (copy-sequence folders)
+                                    :changeNotifications :json-false)))
+             (when-let* ((operations (plist-get copy :fileOperations))
+                         ((listp operations)))
+               (let ((filtered operations) ops-copied)
+                 (dolist (entry eglotx--workspace-file-operation-methods)
+                   (unless (eglotx--backend-allows-p backend (car entry))
+                     (unless ops-copied
+                       (setq filtered (copy-sequence filtered) ops-copied t))
+                     (setq filtered (eglotx--plist-delete filtered (cdr entry)))))
+                 (when ops-copied
+                   (if filtered (put-copy :fileOperations filtered)
+                     (ensure-copy)
+                     (setq copy (eglotx--plist-delete copy :fileOperations)))))))
+            (:semanticTokensProvider
+             (dolist (spec '((:textDocument/semanticTokens/full . :full)
+                             (:textDocument/semanticTokens/range . :range)))
+               (unless (eglotx--backend-allows-p backend (car spec))
+                 (put-copy (cdr spec) :json-false)))
+             (when-let* ((full (plist-get copy :full))
+                         ((listp full))
+                         ((not (eglotx--backend-allows-p
+                                backend :textDocument/semanticTokens/full/delta))))
+               (put-copy :full (plist-put (copy-sequence full) :delta :json-false))))
+            (:renameProvider
+             (unless (eglotx--backend-allows-p backend :textDocument/prepareRename)
+               (put-copy :prepareProvider :json-false)))))
+        (when-let* ((req-methods
+                     (alist-get capability eglotx--composite-capability-methods))
+                    ((not (cl-every
+                           (lambda (m) (eglotx--backend-allows-p backend m))
+                           req-methods))))
+          (setq copy :json-false))
+        (when (and (eq capability :diagnosticProvider) (listp copy))
+          (put-copy :workspaceDiagnostics :json-false))
+        copy))))
 
 (defun eglotx--compute-language-cohort (server)
   "Copy SERVER's MODE to LSP language-ID mapping from Eglot."
@@ -6781,20 +6825,19 @@ event-loop queue."
                      (stringp (cdr-safe entry)))
            collect (cons (car entry) (copy-sequence (cdr entry)))))
 
-(defun eglotx--facade-languages (server)
-  "Return SERVER's cached MODE to LSP language-ID mapping."
-  (or (eglotx--language-cohort server)
-      (let ((computed (eglotx--compute-language-cohort server)))
-        (when computed
-          (setf (eglotx--language-cohort server) computed))
-        computed)))
-
 (defun eglotx--facade-language-ids (server)
   "Return SERVER's stable set of managed LSP language IDs."
-  (let (languages)
-    (dolist (entry (eglotx--facade-languages server) languages)
-      (unless (member (cdr entry) languages)
-        (setq languages (nconc languages (list (cdr entry))))))))
+  (let ((seen (make-hash-table :test #'equal))
+        (cohort (or (eglotx--language-cohort server)
+                    (let ((c (eglotx--compute-language-cohort server)))
+                      (when c (setf (eglotx--language-cohort server) c))
+                      c)))
+        languages)
+    (dolist (entry cohort (nreverse languages))
+      (let ((lang (cdr entry)))
+        (unless (gethash lang seen)
+          (puthash lang t seen)
+          (push lang languages))))))
 
 (defun eglotx--backend-covers-facade-p (server backend)
   "Return non-nil when BACKEND accepts every language managed by SERVER."
@@ -6804,12 +6847,6 @@ event-loop queue."
              (cl-every (lambda (language)
                          (eglotx--backend-accepts-language-p backend language))
                        languages)))))
-
-(defun eglotx--document-capability-p (capability)
-  "Return non-nil when CAPABILITY represents document requests."
-  (when-let* ((method (eglotx--capability-primary-method capability)))
-    (string-prefix-p ":textDocument/"
-                     (symbol-name (eglotx--method-key method)))))
 
 (defun eglotx--capability-covers-facade-p (server pairs)
   "Return non-nil when capability PAIRS cover every SERVER language."
@@ -6864,7 +6901,10 @@ event-loop queue."
   (if (or (not (listp value))
           (not (alist-get capability eglotx--document-selector-method-map)))
       value
-    (let ((universal-p nil) selectors)
+    (let ((universal-p nil)
+          (seen (make-hash-table :test #'equal))
+          (count 0)
+          selectors)
       (dolist (pair pairs)
         (let ((provider (cdr pair)))
           (when (eglotx--truthy-p provider)
@@ -6875,19 +6915,20 @@ event-loop queue."
                       (setq universal-p t)
                     (dolist (filter
                              (eglotx--bounded-document-selector selector))
-                      (unless (member filter selectors)
-                        (when (>= (length selectors)
-                                  eglotx-document-selector-limit)
+                      (unless (gethash filter seen)
+                        (when (>= count eglotx-document-selector-limit)
                           (jsonrpc-error
                            "Aggregate static DocumentSelector exceeds %d filters"
                            eglotx-document-selector-limit))
-                        (setq selectors
-                              (nconc selectors
-                                     (list (copy-tree filter))))))))
+                        (puthash filter t seen)
+                        (push (copy-tree filter) selectors)
+                        (cl-incf count)))))
               (setq universal-p t)))))
       (cond
        (universal-p (eglotx--plist-delete value :documentSelector))
-       (selectors (plist-put value :documentSelector (vconcat selectors)))
+       (selectors
+        (plist-put (copy-sequence value) :documentSelector
+                   (vconcat (nreverse selectors))))
        (t value)))))
 
 (defun eglotx--capability-pairs (server backends capability)
@@ -6899,16 +6940,19 @@ event-loop queue."
     (let ((pairs
            (cl-loop for backend in backends
                     for caps = (eglotx--backend-capabilities backend)
-                    when (and (plist-member caps capability)
+                    for present = (plist-member caps capability)
+                    when (and present
                               (or (null method)
                                   (eglotx--backend-allows-p backend method)))
                     collect
                     (cons backend
                           (eglotx--sanitize-capability-value
                            backend capability
-                           (eglotx--normalize-provider-value
-                            (plist-get caps capability)))))))
-      (if (and (eglotx--document-capability-p capability)
+                           (let ((val (cadr present)))
+                             (if (null val) eglotx--empty-provider val)))))))
+      (if (and (not (eq capability :textDocumentSync))
+               (when-let* ((doc-m (eglotx--capability-primary-method capability)))
+                 (string-prefix-p ":textDocument/" (symbol-name doc-m)))
                (not (eglotx--capability-covers-facade-p server pairs)))
           nil
         pairs))))
@@ -6923,6 +6967,18 @@ event-loop queue."
     (and key (listp operations)
          (not (eglotx--json-false-p (plist-get operations key))))))
 
+(defun eglotx--select-singleton-pair (server methods pairs pred)
+  "Return (PINNED . SELECTED) from PAIRS for singleton METHODS in SERVER."
+  (let* ((pinned (seq-some
+                  (lambda (m) (gethash m (eglotx--singleton-providers server)))
+                  methods))
+         (selected
+          (if pinned
+              (let ((pair (assq pinned pairs)))
+                (and pair (funcall pred pair) pair))
+            (cl-find-if pred pairs))))
+    (cons pinned selected)))
+
 (defun eglotx--merge-workspace-capability (server pairs)
   "Combine nested workspace capability PAIRS for SERVER deterministically."
   (let (folders-supported folders-changes operations result)
@@ -6930,10 +6986,9 @@ event-loop queue."
       (let* ((workspace (cdr pair))
              (folders (and (listp workspace)
                            (plist-get workspace :workspaceFolders)))
-             (supported
-              (and (listp folders)
-                   (not (eglotx--json-false-p
-                         (plist-get folders :supported))))))
+             (supported (and (listp folders)
+                             (not (eglotx--json-false-p
+                                   (plist-get folders :supported))))))
         (when supported
           (setq folders-supported t)
           (unless (eglotx--json-false-p
@@ -6952,23 +7007,15 @@ event-loop queue."
     (dolist (entry eglotx--workspace-file-operation-methods)
       (when (eglotx--client-supports-file-operation-p server (car entry))
         (let* ((method (car entry))
-               (pinned (gethash method
-                                (eglotx--singleton-providers server)))
-               (selected
-                (if pinned
-                    (let ((pair (assq pinned pairs)))
-                      (and pair
-                           (eglotx--workspace-method-option
-                            (cdr pair) method)
-                           pair))
-                  (cl-find-if
-                   (lambda (pair)
-                     (eglotx--workspace-method-option (cdr pair) method))
-                   pairs))))
+               (choice (eglotx--select-singleton-pair
+                        server (list method) pairs
+                        (lambda (pair)
+                          (eglotx--workspace-method-option (cdr pair) method))))
+               (pinned (car choice))
+               (selected (cdr choice)))
           (when-let* ((selected selected)
-                    (options
-                     (eglotx--workspace-method-option
-                      (cdr selected) method)))
+                      (options (eglotx--workspace-method-option
+                                (cdr selected) method)))
             (setq operations
                   (plist-put operations (cdr entry) (copy-tree options)))
             (unless pinned
@@ -6980,38 +7027,27 @@ event-loop queue."
 
 (defun eglotx--merge-notebook-sync-capability (server pairs)
   "Select and pin one notebook-sync provider from PAIRS for SERVER."
-  (let* ((pinned
-          (seq-some
-           (lambda (method)
-             (gethash method (eglotx--singleton-providers server)))
-           eglotx--notebook-sync-methods))
-         (eligible-p
-          (lambda (pair)
-            (let ((backend (car pair))
-                  (value (cdr pair)))
-              (and (eglotx--truthy-p value)
-                   (cl-every
-                    (lambda (method)
-                      (eglotx--backend-allows-p backend method))
-                    '(:notebookDocument/didOpen
-                      :notebookDocument/didChange
-                      :notebookDocument/didClose))))))
-         (selected
-          (if pinned
-              (let ((pair (assq pinned pairs)))
-                (and pair (funcall eligible-p pair) pair))
-            (cl-find-if eligible-p pairs))))
+  (let* ((choice (eglotx--select-singleton-pair
+                  server eglotx--notebook-sync-methods pairs
+                  (lambda (pair)
+                    (and (eglotx--truthy-p (cdr pair))
+                         (cl-every
+                          (lambda (m) (eglotx--backend-allows-p (car pair) m))
+                          '(:notebookDocument/didOpen
+                            :notebookDocument/didChange
+                            :notebookDocument/didClose))))))
+         (pinned (car choice))
+         (selected (cdr choice)))
     (when-let* ((selected selected)
-              (backend (car selected))
-              (value (cdr selected)))
+                (backend (car selected))
+                (value (cdr selected)))
       (unless pinned
         (dolist (method eglotx--notebook-sync-methods)
           (when (and (eglotx--backend-allows-p backend method)
                      (or (not (eq method :notebookDocument/didSave))
                          (and (listp value)
                               (eglotx--truthy-p (plist-get value :save)))))
-            (puthash method backend
-                     (eglotx--singleton-providers server)))))
+            (puthash method backend (eglotx--singleton-providers server)))))
       (let ((copy (copy-tree value)))
         (when (and (listp copy)
                    (not (eglotx--backend-allows-p
@@ -7021,61 +7057,42 @@ event-loop queue."
 
 (defun eglotx--merge-semantic-capability (server pairs)
   "Select one semantic-token provider from PAIRS and pin it in SERVER."
-  (let* ((pinned
-          (seq-some
-           (lambda (method)
-             (gethash method (eglotx--singleton-providers server)))
-           eglotx--semantic-token-methods))
-         (eligible-p
-          (lambda (pair)
-            (let* ((backend (car pair))
-                   (provider (cdr pair)))
-              (and (eglotx--capability-covers-facade-p
-                    server (list pair))
-                   (listp provider)
-                   (or (and (eglotx--backend-allows-p
-                             backend :textDocument/semanticTokens/full)
-                            (eglotx--semantic-option-enabled-p
-                             provider :full))
-                       (and (eglotx--backend-allows-p
-                             backend :textDocument/semanticTokens/range)
-                            (eglotx--semantic-option-enabled-p
-                             provider :range)))))))
-         (selected
-          (if pinned
-              (let ((pair (assq pinned pairs)))
-                (and pair (funcall eligible-p pair) pair))
-            (cl-find-if eligible-p pairs))))
+  (let* ((choice (eglotx--select-singleton-pair
+                  server eglotx--semantic-token-methods pairs
+                  (lambda (pair)
+                    (let ((backend (car pair))
+                          (provider (cdr pair)))
+                      (and (eglotx--capability-covers-facade-p
+                            server (list pair))
+                           (listp provider)
+                           (or (and (eglotx--backend-allows-p
+                                     backend :textDocument/semanticTokens/full)
+                                    (eglotx--semantic-option-enabled-p
+                                     provider :full))
+                               (and (eglotx--backend-allows-p
+                                     backend :textDocument/semanticTokens/range)
+                                    (eglotx--semantic-option-enabled-p
+                                     provider :range))))))))
+         (selected (cdr choice)))
     (when-let* ((selected selected)
-              (backend (car selected))
-              (provider (cdr selected)))
-    (let ((full (plist-get provider :full)))
-      (when (and (eglotx--backend-allows-p
-                  backend :textDocument/semanticTokens/full)
-                 (eglotx--semantic-option-enabled-p provider :full))
-        (puthash :textDocument/semanticTokens/full backend
-                 (eglotx--singleton-providers server)))
-      (when (and (listp full)
-                 (eglotx--backend-allows-p
-                  backend :textDocument/semanticTokens/full/delta)
-                 (eglotx--truthy-p (plist-get full :delta)))
-        (puthash :textDocument/semanticTokens/full/delta backend
-                 (eglotx--singleton-providers server)))
-      (when (and (eglotx--backend-allows-p
-                  backend :textDocument/semanticTokens/range)
-                 (eglotx--semantic-option-enabled-p provider :range))
-        (puthash :textDocument/semanticTokens/range backend
-                 (eglotx--singleton-providers server))))
+                (backend (car selected))
+                (provider (cdr selected)))
+      (let ((full (plist-get provider :full))
+            (table (eglotx--singleton-providers server)))
+        (when (and (eglotx--backend-allows-p
+                    backend :textDocument/semanticTokens/full)
+                   (eglotx--semantic-option-enabled-p provider :full))
+          (puthash :textDocument/semanticTokens/full backend table))
+        (when (and (listp full)
+                   (eglotx--backend-allows-p
+                    backend :textDocument/semanticTokens/full/delta)
+                   (eglotx--truthy-p (plist-get full :delta)))
+          (puthash :textDocument/semanticTokens/full/delta backend table))
+        (when (and (eglotx--backend-allows-p
+                    backend :textDocument/semanticTokens/range)
+                   (eglotx--semantic-option-enabled-p provider :range))
+          (puthash :textDocument/semanticTokens/range backend table)))
       (copy-tree provider))))
-
-(defun eglotx--known-capability-p (capability)
-  "Return non-nil when CAPABILITY has an explicit Eglotx policy."
-  (or (memq capability
-            '(:textDocumentSync :workspace :notebookDocumentSync
-              :positionEncoding))
-      (cl-some (lambda (entry)
-                 (eq capability (plist-get (cdr entry) :capability)))
-               eglotx--method-policies)))
 
 (defun eglotx--combine-capability (server capability pairs)
   "Combine CAPABILITY PAIRS for SERVER using capability-specific semantics."
@@ -7083,7 +7100,10 @@ event-loop queue."
     (:textDocumentSync
      (eglotx--merged-text-sync (mapcar #'car pairs)))
     (:completionProvider
-     (let ((provider (eglotx--merge-trigger-provider pairs)))
+     (let ((provider
+            (eglotx--merge-resolving-provider
+             pairs '(:triggerCharacters :retriggerCharacters
+                     :allCommitCharacters))))
        ;; The facade itself can resolve compact CompletionList edit ranges,
        ;; even when the owning child cannot.  Advertise that local operation
        ;; only to clients which explicitly accept `textEdit' during resolve.
@@ -7096,7 +7116,9 @@ event-loop queue."
              (list :resolveProvider t))
          provider)))
     (:signatureHelpProvider
-     (eglotx--merge-trigger-provider pairs))
+     (eglotx--merge-resolving-provider
+      pairs '(:triggerCharacters :retriggerCharacters
+              :allCommitCharacters)))
     (:codeActionProvider
      (eglotx--merge-code-action-provider server pairs))
     ((or :codeLensProvider :documentLinkProvider :inlayHintProvider
@@ -7116,16 +7138,15 @@ event-loop queue."
      (eglotx--merge-semantic-capability server pairs))
     (:positionEncoding "utf-16")
     (_
-     (if (eglotx--known-capability-p capability)
+     (if (gethash capability eglotx--known-capability-table)
          (copy-tree (eglotx--first-truthy (mapcar #'cdr pairs)))
        ;; Unknown and experimental methods follow the primary backend, so do
-       ;; not advertise a secondary-only capability that would cross-route.
-       ;; Select the primary independently of PAIRS: that list contains only
-       ;; backends which mentioned CAPABILITY, so taking its first element
-       ;; could silently promote a lower-priority provider.
+       ;; not advertise a secondary-only capability (or one on a `:only'-
+       ;; restricted backend) that would cross-route.
        (when-let* ((primary
                     (seq-find #'eglotx--backend-running-p
                               (eglotx--backends server)))
+                   ((null (eglotx--backend-only primary)))
                    (pair (assq primary pairs))
                    ((eglotx--truthy-p (cdr pair)))
                    ((eglotx--backend-covers-facade-p server primary)))
@@ -7133,7 +7154,7 @@ event-loop queue."
 
 (defun eglotx--combine-capabilities (server backends)
   "Combine BACKENDS capabilities into SERVER's deterministic facade."
-  (let (result)
+  (let (rev)
     (dolist (capability (eglotx--capability-keys backends))
       (unless (memq capability '(:positionEncoding :$streamingDiagnosticsProvider))
         (let* ((pairs
@@ -7156,71 +7177,34 @@ event-loop queue."
             (setq value
                   (eglotx--merge-static-document-selectors
                    capability projection-pairs value))
-            (setq result
-                  (plist-put
-                   result capability
-                   (eglotx--denormalize-provider-value value)))))))
-    (setq result (plist-put result :positionEncoding "utf-16"))
+            (push capability rev)
+            (push (if (eq value eglotx--empty-provider) nil value) rev)))))
+    (push :positionEncoding rev)
+    (push "utf-16" rev)
     (when (eglotx--stream-diagnostics-p server)
-      (setq result (plist-put result :$streamingDiagnosticsProvider t)))
-    result))
+      (push :$streamingDiagnosticsProvider rev)
+      (push t rev))
+    (nreverse rev)))
 
 (defun eglotx--recompute-facade-capabilities (server)
   "Rebuild SERVER capability projection from its running child contributions."
-  (let ((backends (seq-filter #'eglotx--backend-running-p
-                              (eglotx--backends server))))
-    (eglotx--pin-singleton-providers server backends)
-    (let ((capabilities (eglotx--combine-capabilities server backends)))
-      (setf (eglotx--facade-capabilities server) (copy-tree capabilities)
-            (eglot--capabilities server) (copy-tree capabilities))
-      capabilities)))
-
-(defun eglotx--stateful-singleton-method-p (method)
-  "Return non-nil when METHOD must not fail over between providers."
-  (let ((key (eglotx--method-key method)))
-    (or (memq key
-              '(:textDocument/semanticTokens/full
-                :textDocument/semanticTokens/full/delta
-                :textDocument/semanticTokens/range))
-        (memq key eglotx--notebook-sync-methods)
-        (alist-get key eglotx--workspace-file-operation-methods))))
-
-(defun eglotx--pin-singleton-providers (server backends)
-  "Pin singleton request methods in SERVER to negotiated BACKENDS."
-  (dolist (entry eglotx--method-policies)
-    (let* ((method (car entry))
-           (policy (cdr entry))
-           (capability (plist-get policy :capability)))
-      (when (and (eq (plist-get policy :route) 'exclusive)
-                 (eglotx--stateful-singleton-method-p method)
-                 (not (gethash method
-                               (eglotx--singleton-providers server)))
-                 (not (eq capability :semanticTokensProvider))
-                 (not (alist-get
-                       method eglotx--workspace-file-operation-methods)))
-        (when-let* ((backend
-                     (seq-find
-                      (lambda (candidate)
-                        (and (eglotx--backend-allows-p candidate method)
-                             (eglotx--backend-capable-p
-                              candidate method capability)))
-                      backends)))
-          (puthash method backend (eglotx--singleton-providers server)))))))
+  (let* ((backends (seq-filter #'eglotx--backend-running-p
+                               (eglotx--backends server)))
+         (capabilities (eglotx--combine-capabilities server backends)))
+    (setf (eglot--capabilities server) (copy-tree capabilities))
+    capabilities))
 
 (defun eglotx--merge-initialize (server outcomes)
   "Combine successful initialize OUTCOMES for SERVER."
   (let ((backends (mapcar #'car outcomes)) names versions)
     ;; Eglot 31 keeps pull and streaming diagnostics in disjoint maps whose
-    ;; updates clear one another.  If any child supports pull diagnostics, use
-    ;; ordinary publishDiagnostics for push-only siblings; Eglot merges that
+    ;; updates clear one another.  If the facade negotiates pull diagnostics,
+    ;; use ordinary publishDiagnostics for push-only siblings; Eglot merges that
     ;; pushed map with pulled reports.  Streaming remains the fast path when
-    ;; the whole cohort is push-only.
+    ;; the facade does not advertise pull diagnostics.
     (when (and (eglotx--stream-diagnostics-p server)
-               (seq-some
-                #'eglotx--backend-pull-diagnostics-p
-                backends))
+               (eglotx--capability-pairs server backends :diagnosticProvider))
       (setf (eglotx--stream-diagnostics-p server) nil))
-    (eglotx--pin-singleton-providers server backends)
     (dolist (pair outcomes)
       (let* ((backend (car pair))
              (info (plist-get (cdr pair) :serverInfo)))
@@ -7229,7 +7213,6 @@ event-loop queue."
         (when-let* ((version (plist-get info :version)))
           (push version versions))))
     (let ((capabilities (eglotx--combine-capabilities server backends)))
-      (setf (eglotx--facade-capabilities server) (copy-tree capabilities))
       (list :capabilities capabilities
             :serverInfo
             (append
@@ -7318,85 +7301,73 @@ child `data' can never replace its saved routing cookie with a facade token."
            (eglotx--request-params request) merged)
         merged))))
 
+(defun eglotx--collect-unique-outcomes (outcomes transform-fn &optional key-fn)
+  "Collect deduplicated OUTCOMES items into a vector via TRANSFORM-FN."
+  (let ((seen (make-hash-table :test #'equal))
+        result)
+    (dolist (pair outcomes)
+      (let ((backend (car pair)))
+        (dolist (item (eglotx--sequence-list (cdr pair)))
+          (let ((key (if key-fn (funcall key-fn item) item)))
+            (unless (gethash key seen)
+              (puthash key t seen)
+              (push (funcall transform-fn backend item key) result))))))
+    (vconcat (nreverse result))))
+
 (defun eglotx--merge-append (server request outcomes)
   "Use SERVER to stably append and de-duplicate OUTCOMES for REQUEST.
 Exact JSON equality is the only generic collection identity that is safe
 across independent servers.  When duplicates exist, the first result in
 backend-priority order owns the item."
   (let ((policy (eglotx--request-policy request))
-        (uri (eglotx--response-uri request))
-        (seen (make-hash-table :test #'equal))
-        result)
-    (dolist (pair outcomes)
-      (let ((backend (car pair)))
-        (dolist (item (eglotx--sequence-list (cdr pair)))
-          (unless (gethash item seen)
-            (puthash item t seen)
-            (push
-             (cond
-              ;; A CodeAction result may legally contain a raw Command.  It
-              ;; has no resolve data, so adding facade `:data' would both leak
-              ;; onto executeCommand and waste an ownership-ring entry.
-              ((and (eq (eglotx--request-method request)
-                        :textDocument/codeAction)
-                    (listp item)
-                    (stringp (plist-get item :command)))
-               (eglotx--tag-command-object server backend item uri))
-              ((and (plist-get policy :affinity) (listp item))
-               (eglotx--tag-owned-object
-                server backend item (eglotx--request-method request)
-                uri (plist-get policy :commands)))
-              (t item))
-             result)))))
-    (vconcat (nreverse result))))
+        (uri (eglotx--response-uri request)))
+    (eglotx--collect-unique-outcomes
+     outcomes
+     (lambda (backend item _key)
+       (cond
+        ;; A CodeAction result may legally contain a raw Command without
+        ;; resolve data; tagging only `:command' avoids leaking `:data'.
+        ((and (eq (eglotx--request-method request) :textDocument/codeAction)
+              item (listp item) (stringp (plist-get item :command)))
+         (eglotx--tag-command-object server backend item uri))
+        ((and (plist-get policy :affinity) item (listp item))
+         (eglotx--tag-owned-object
+          server backend item (eglotx--request-method request)
+          uri (plist-get policy :commands)))
+        (t item))))))
 
 (defun eglotx--merge-hierarchy-calls (server request outcomes)
   "Use SERVER to tag nested items in REQUEST OUTCOMES with their owner."
-  (let* ((policy (eglotx--request-policy request))
-         (item-key (plist-get policy :item-key))
-         (seen (make-hash-table :test #'equal))
-         result)
-    (dolist (pair outcomes)
-      (let ((backend (car pair)))
-        (dolist (call (eglotx--sequence-list (cdr pair)))
-          (unless (gethash call seen)
-            (puthash call t seen)
-            (let ((item (and (listp call) (plist-get call item-key))))
-              (push
-               (if (listp item)
-                   (plist-put
-                    (copy-sequence call) item-key
-                    (eglotx--tag-owned-object
-                     server backend item
-                     (eglotx--request-method request)
-                     (plist-get item :uri) nil))
-                 call)
-               result))))))
-    (vconcat (nreverse result))))
-
-(defun eglotx--normalize-location (location)
-  "Return LOCATION or LocationLink represented as a Location object."
-  (if (and (listp location) (plist-member location :targetUri))
-      (list :uri (plist-get location :targetUri)
-            :range (or (plist-get location :targetSelectionRange)
-                       (plist-get location :targetRange)))
-    location))
-
-(defun eglotx--location-key (location)
-  "Return a de-duplication key for normalized LOCATION."
-  (list (plist-get location :uri) (plist-get location :range)))
+  (let ((item-key (plist-get (eglotx--request-policy request) :item-key)))
+    (eglotx--collect-unique-outcomes
+     outcomes
+     (lambda (backend call _key)
+       (let ((item (and call (listp call) (plist-get call item-key))))
+         (if (and item (listp item))
+             (plist-put (copy-sequence call) item-key
+                        (eglotx--tag-owned-object
+                         server backend item (eglotx--request-method request)
+                         (plist-get item :uri) nil))
+           call))))))
 
 (defun eglotx--merge-locations (outcomes)
   "Combine and de-duplicate location OUTCOMES."
-  (let ((seen (make-hash-table :test #'equal)) result)
+  (let ((seen (make-hash-table :test #'equal))
+        result)
     (dolist (pair outcomes)
       (dolist (location (eglotx--sequence-list (cdr pair)))
-        (let* ((normalized (eglotx--normalize-location location))
-               (key (eglotx--location-key normalized)))
+        (let* ((norm (if (and (listp location)
+                              (plist-member location :targetUri))
+                         (list :uri (plist-get location :targetUri)
+                               :range (or (plist-get location
+                                                     :targetSelectionRange)
+                                          (plist-get location :targetRange)))
+                       location))
+               (key (list (plist-get norm :uri) (plist-get norm :range))))
           (unless (gethash key seen)
             (puthash key t seen)
-            (setq result (nconc result (list normalized)))))))
-    (vconcat result)))
+            (push norm result)))))
+    (vconcat (nreverse result))))
 
 (defun eglotx--completion-items-shape (items)
   "Classify ITEMS as an empty, vector, list, or singleton result."
@@ -7492,62 +7463,105 @@ backend-priority order owns the item."
       ;; needs an indexed token, so Tailwind's itemDefaults fast path creates
       ;; O(backends) strings rather than O(items) strings.
       (when prefix
-        (cl-loop for segment in segments
-                 for segment-index from 0
-                 do (setf (eglotx--completion-segment-token segment)
-                          (eglotx--completion-token
-                           prefix batch (+ total segment-index)))))
+        (let ((segment-index 0))
+          (dolist (segment segments)
+            (setf (eglotx--completion-segment-token segment)
+                  (eglotx--completion-token
+                   prefix batch (+ total segment-index)))
+            (cl-incf segment-index))))
       (dolist (entry prepared)
         (let* ((segment (nth 0 entry))
                (items (nth 1 entry))
                (defaults (nth 2 entry))
                (shape (nth 3 entry))
                (backend (eglotx--completion-segment-backend segment))
-               (index (eglotx--completion-segment-start segment)))
-          (cl-labels
-              ((emit
-                (item)
-                (if (not (listp item))
-                    (aset output index item)
-                  (let ((copy (copy-sequence item))
-                        (item-data-p (plist-member item :data)))
-                    (when item-data-p
-                      (let ((overrides
-                             (or
-                              (eglotx--completion-segment-data segment)
-                              (setf
-                               (eglotx--completion-segment-data segment)
-                               (make-vector
-                                (- (eglotx--completion-segment-end segment)
-                                   (eglotx--completion-segment-start segment))
-                                eglotx--missing-value)))))
-                        (aset overrides
-                              (- index
-                                 (eglotx--completion-segment-start segment))
-                              (plist-get item :data))))
-                    (when (and defaults
-                               (not defer-edit-range-p)
-                               (plist-member defaults :editRange))
-                      (setq copy
-                            (eglotx--completion-with-edit-range
-                             item (plist-get defaults :editRange) nil copy)))
-                    (setq copy
-                          (plist-put
-                           copy :data
-                           (if item-data-p
-                               (eglotx--completion-token prefix batch index)
-                             (eglotx--completion-segment-token segment))))
-                    (aset output index
-                          (eglotx--tag-completion-command
-                           server backend copy item uri))))
-                (cl-incf index)))
-            (pcase shape
-             ('vector
-              (dotimes (item-index (length items))
-                (emit (aref items item-index))))
-             ('list
-              (dolist (item items) (emit item)))
-             ('singleton (emit items))))))
+               (seg-start (eglotx--completion-segment-start segment))
+               (seg-token (eglotx--completion-segment-token segment))
+               (eager-edit-range
+                (if (and defaults
+                         (not defer-edit-range-p)
+                         (plist-member defaults :editRange))
+                    (plist-get defaults :editRange)
+                  eglotx--missing-value))
+               (eager-p (not (eq eager-edit-range eglotx--missing-value)))
+               (overrides (eglotx--completion-segment-data segment))
+               (cmd-cache nil)
+               (index seg-start)
+               (iter (if (eq shape 'vector) 0 nil))
+               (iter-end (if (eq shape 'vector) (length items) 0))
+               (list-tail (and (eq shape 'list) items))
+               (single-pending (eq shape 'singleton)))
+          (while (cond ((eq shape 'vector) (< iter iter-end))
+                       ((eq shape 'list) list-tail)
+                       (single-pending (setq single-pending nil) t))
+            (let ((item (cond ((eq shape 'vector)
+                               (prog1 (aref items iter) (cl-incf iter)))
+                              ((eq shape 'list)
+                               (pop list-tail))
+                              (t items))))
+              (if (or (null item) (not (listp item)))
+                  (aset output index item)
+                (let ((tail item)
+                      (has-data nil) (data-val nil)
+                      (has-cmd nil) (cmd-val nil))
+                  (while tail
+                    (let ((k (car tail)))
+                      (cond
+                       ((and (eq k :data) (not has-data))
+                        (setq has-data t data-val (cadr tail)))
+                       ((and (eq k :command) (not has-cmd))
+                        (setq has-cmd t cmd-val (cadr tail)))))
+                    (setq tail (cddr tail)))
+                  (if (and (not has-data) (not has-cmd) (not eager-p))
+                      ;; Fast path: share immutable item spine without copying.
+                      (aset output index (cons :data (cons seg-token item)))
+                    (let* ((tok (if has-data
+                                    (let ((s (format "%s%d" prefix index)))
+                                      (put-text-property
+                                       0 (length s)
+                                       'eglotx--completion-lease batch s)
+                                      (unless overrides
+                                        (setq overrides
+                                              (eglotx--ensure-segment-overrides
+                                               segment)))
+                                      (aset overrides (- index seg-start) data-val)
+                                      s)
+                                  seg-token))
+                           (tagged-cmd
+                            (when has-cmd
+                              (cond
+                               ((stringp cmd-val)
+                                (or (cdr (assoc cmd-val cmd-cache))
+                                    (let ((tval (eglotx--command-token
+                                                 server backend cmd-val)))
+                                      (push (cons cmd-val tval) cmd-cache)
+                                      tval)))
+                               ((and (consp cmd-val)
+                                     (stringp (plist-get cmd-val :command))
+                                     (not (plist-member cmd-val :label)))
+                                (let* ((cname (plist-get cmd-val :command))
+                                       (tok2 (or (cdr (assoc cname cmd-cache))
+                                                 (let ((v (eglotx--command-token
+                                                           server backend cname)))
+                                                   (push (cons cname v) cmd-cache)
+                                                   v))))
+                                  (plist-put (copy-sequence cmd-val)
+                                             :command tok2)))
+                               ((consp cmd-val)
+                                (eglotx--tag-command-object
+                                 server backend cmd-val uri))
+                               (t cmd-val))))
+                           (copy (let ((c (copy-sequence item)))
+                                   (setq c (plist-put c :data tok))
+                                   (when has-cmd
+                                     (setq c (plist-put c :command tagged-cmd)))
+                                   c)))
+                      (when eager-p
+                        (setq copy
+                              (eglotx--completion-with-edit-range
+                               item eager-edit-range nil copy)))
+                      (aset output index copy))))))
+            (cl-incf index))))
       ;; Publish only after the complete result has been transformed.  A
       ;; malformed item or non-local exit therefore cannot expose a half-batch.
       (when batch
@@ -7571,10 +7585,6 @@ backend-priority order owns the item."
               (unless (string-suffix-p "\n" text) "\n")
               fence))))
 
-(defun eglotx--plaintext-markdown (text)
-  "Represent plaintext TEXT losslessly inside a Markdown fenced block."
-  (eglotx--fenced-markdown text))
-
 (defun eglotx--hover-markdown (contents)
   "Convert Hover CONTENTS to a Markdown string."
   (cond
@@ -7586,7 +7596,7 @@ backend-priority order owns the item."
     (let ((value (or (plist-get contents :value) "")))
       (if (equal (plist-get contents :kind) "plaintext")
           (if (string-empty-p value) ""
-            (eglotx--plaintext-markdown value))
+            (eglotx--fenced-markdown value))
         value)))
    ((and (listp contents) (plist-member contents :language))
     (eglotx--fenced-markdown (or (plist-get contents :value) "")
@@ -7604,11 +7614,11 @@ backend-priority order owns the item."
                          (plist-get hover :contents)))
                   ((not (string-empty-p text))))
         (unless range (setq range (plist-get hover :range)))
-        (setq parts (nconc parts (list text)))))
+        (push text parts)))
     (when parts
       (append (list :contents
                     (list :kind "markdown"
-                          :value (string-join parts "\n\n---\n\n")))
+                          :value (string-join (nreverse parts) "\n\n---\n\n")))
               (when range (list :range range))))))
 
 (defun eglotx--validate-diagnostic-report (report)
@@ -7742,13 +7752,14 @@ backend-priority order owns the item."
 
 (defun eglotx--related-diagnostic-current-p (server request uri)
   "Return whether URI stayed unchanged since diagnostic REQUEST was sent."
-  (<= (gethash (eglotx--canonical-document-uri server uri)
-               (eglotx--document-mutation-epochs server)
-               0)
-      (or (eglotx--request-document-mutation-epoch request)
-          ;; Unit-level callers which construct a request directly have no
-          ;; asynchronous dispatch boundary and therefore observe now.
-          (eglotx--document-mutation-epoch server))))
+  (let ((canonical (eglotx--canonical-document-uri server uri)))
+    (<= (gethash canonical
+                 (eglotx--document-mutation-epochs server)
+                 (eglotx--document-mutation-floor server))
+        (or (eglotx--request-document-mutation-epoch request)
+            ;; Unit-level callers which construct a request directly have no
+            ;; asynchronous dispatch boundary and therefore observe now.
+            (eglotx--document-mutation-epoch server)))))
 
 (defun eglotx--merge-diagnostic-results (server request outcomes)
   "Combine pull-diagnostic OUTCOMES for REQUEST through SERVER."
@@ -7769,7 +7780,7 @@ backend-priority order owns the item."
           (and (eglotx--request-targets request)
                (= (length valid-outcomes)
                   (length (eglotx--request-targets request)))))
-         related-order items)
+         related-order item-chunks)
     (dolist (pair valid-outcomes)
       (let ((backend (car pair))
             (payload (cdr pair)))
@@ -7779,13 +7790,10 @@ backend-priority order owns the item."
            (eglotx--diagnostic-child-cursor-create
             :result-id (plist-get payload :resultId))
            cursor-values))
-        (setq items
-              (nconc
-               items
-                (append
-                 (eglotx--pull-diagnostic-snapshot
-                 server backend uri payload t)
-                nil)))
+        (let ((snap (eglotx--pull-diagnostic-snapshot
+                     server backend uri payload t)))
+          (when (> (length snap) 0)
+            (push snap item-chunks)))
         (dolist (entry
                  (eglotx--related-document-entries
                   server (plist-get payload :relatedDocuments)))
@@ -7804,7 +7812,7 @@ backend-priority order owns the item."
                                      related-cursor-values)
                             created)))
                      (diagnostics
-                     (eglotx--pull-diagnostic-snapshot
+                      (eglotx--pull-diagnostic-snapshot
                        server backend related-uri report t)))
                 (when (stringp (plist-get report :resultId))
                   (puthash
@@ -7818,42 +7826,44 @@ backend-priority order owns the item."
                 (puthash
                  related-uri
                  (cons (or (car-safe old) wire-key)
-                       (nconc (cdr-safe old) (append diagnostics nil)))
+                       (cons diagnostics (cdr-safe old)))
                  related-reports)))))))
-    (when (and eglotx-max-diagnostics
-               (> (length items) eglotx-max-diagnostics))
-      (setq items (seq-take items eglotx-max-diagnostics)))
-    ;; Push-only siblings stay in Eglot's ordinary pushed-diagnostics map;
-    ;; including them here would make Eglot 31 report each diagnostic twice.
-    (let ((result-id
-           (and complete-p
-                (eglotx--remember-diagnostic-cursor
-                 server uri cursor-values)))
-          related)
-      (dolist (related-uri (nreverse related-order))
-        (let* ((entry (gethash related-uri related-reports))
-               (wire-key (car entry))
-               (diagnostics (cdr entry))
-               (visible
-                (if eglotx-max-diagnostics
-                    (seq-take diagnostics eglotx-max-diagnostics)
-                  diagnostics))
-               (related-result-id
-                (and complete-p
-                     (eglotx--remember-diagnostic-cursor
-                      server related-uri
-                      (gethash related-uri related-cursor-values))))
-               (report
-                (append (list :kind "full" :items (vconcat visible))
-                        (when related-result-id
-                          (list :resultId related-result-id)))))
-          ;; Push key then value so one final reversal restores plist order.
-          (push wire-key related)
-          (push report related)))
-      (append (list :kind "full" :items (vconcat items))
-              (when result-id (list :resultId result-id))
-              (when related
-                (list :relatedDocuments (nreverse related)))))))
+    (let ((merged-items (apply #'vconcat (nreverse item-chunks))))
+      (when (and eglotx-max-diagnostics
+                 (> (length merged-items) eglotx-max-diagnostics))
+        (setq merged-items (seq-subseq merged-items 0 eglotx-max-diagnostics)))
+      ;; Push-only siblings stay in Eglot's ordinary pushed-diagnostics map;
+      ;; including them here would make Eglot 31 report each diagnostic twice.
+      (let ((result-id
+             (and complete-p
+                  (eglotx--remember-diagnostic-cursor
+                   server uri cursor-values)))
+            related)
+        (dolist (related-uri (nreverse related-order))
+          (let* ((entry (gethash related-uri related-reports))
+                 (wire-key (car entry))
+                 (diagnostics (apply #'vconcat (nreverse (cdr entry))))
+                 (visible
+                  (if (and eglotx-max-diagnostics
+                           (> (length diagnostics) eglotx-max-diagnostics))
+                      (seq-subseq diagnostics 0 eglotx-max-diagnostics)
+                    diagnostics))
+                 (related-result-id
+                  (and complete-p
+                       (eglotx--remember-diagnostic-cursor
+                        server related-uri
+                        (gethash related-uri related-cursor-values))))
+                 (report
+                  (append (list :kind "full" :items visible)
+                          (when related-result-id
+                            (list :resultId related-result-id)))))
+            ;; Push key then value so one final reversal restores plist order.
+            (push wire-key related)
+            (push report related)))
+        (append (list :kind "full" :items merged-items)
+                (when result-id (list :resultId result-id))
+                (when related
+                  (list :relatedDocuments (nreverse related))))))))
 
 (defun eglotx--merge-responses (server request outcomes)
   "Combine successful OUTCOMES for REQUEST through SERVER."
@@ -7874,16 +7884,13 @@ backend-priority order owns the item."
 (defun eglotx--jsonrpc-receive-around (original connection message)
   "Call ORIGINAL for CONNECTION and MESSAGE, preserving child request IDs.
 Capture the request ID before jsonrpc.el calls its ID-less dispatcher."
-  (if (and (object-of-class-p connection 'eglotx--child-connection)
-           (listp message)
-           (plist-get message :method)
-           (plist-get message :id))
-    (let ((eglotx--child-request-envelope
-           (list connection
-                 (plist-get message :id)
-                 (plist-get message :method))))
-      (funcall original connection message))
-    (funcall original connection message)))
+  (let* ((child-p (and (object-of-class-p connection 'eglotx--child-connection)
+                       (listp message)))
+         (id (and child-p (plist-get message :id))))
+    (if (and id (plist-get message :method))
+        (let ((eglotx--child-request-envelope (list connection id)))
+          (funcall original connection message))
+      (funcall original connection message))))
 
 (defun eglotx--jsonrpc-request-around (original connection method params &rest args)
   "Call ORIGINAL on CONNECTION for METHOD, PARAMS, and ARGS.
