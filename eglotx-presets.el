@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 CHEN Xian'an
 
 ;; Author: CHEN Xian'an <xianan.chen@gmail.com>
-;; Assisted-by: Codex:GPT-5
+;; Assisted-by: GPT, Gemini
 
 ;; This file is not part of GNU Emacs.
 
@@ -45,6 +45,8 @@
                   "eglotx"
                   (server source target-name method params
                           success-function error-function))
+
+(defconst eglotx-presets--formatter-priority 120)
 
 (defconst eglotx-presets--marker-candidate-regexp
   "\\(?:\\`\\|[._-]\\)\\(?:\\.eslint\\|eslint\\|tailwind\\|biome\\)"
@@ -251,8 +253,6 @@
       (string-prefix-p "@typescript-eslint/" name)))
 
 (defun eglotx-presets--manifest-dependency-p (manifest predicate)
-  "Return non-nil when MANIFEST has a dependency satisfying PREDICATE.
-PREDICATE may be an exact package-name string or a predicate function."
   (catch 'found
     (dolist (section '("dependencies" "devDependencies" "peerDependencies"
                        "optionalDependencies"))
@@ -351,14 +351,6 @@ When CONFIG-ONLY is non-nil, exclude the legacy ignore-only signal."
 (defun eglotx-presets--directory-marker-intent
     (directory find-eslint find-tailwind find-biome
                &optional eslint-config-only context)
-  "Return marker intent found in DIRECTORY.
-
-Only inspect the categories selected by FIND-ESLINT, FIND-TAILWIND, and
-FIND-BIOME.  ESLINT-CONFIG-ONLY excludes `.eslintignore', which signals generic
-ESLint use but cannot configure an embedded document parser.  Use CONTEXT
-caches for one unsorted, keyword-prefiltered local directory read, retain only
-a bounded number of candidates, and stop as soon as every selected category is
-found."
   (let* ((ctx (or context
                   (eglotx-presets--context-create
                    :root directory
@@ -477,7 +469,7 @@ ESLINT-CONFIG-ONLY excludes an ignore file as ESLint intent."
 When LANGUAGES is non-nil, accept only those LSP language IDs."
   (list :name "biome"
         :command (list path "lsp-proxy")
-        :priority 120
+        :priority eglotx-presets--formatter-priority
         :required nil
         :settings (eglotx-presets--biome-settings)
         :only eglotx-presets--biome-addon-only
@@ -501,7 +493,6 @@ Use discovery CONTEXT so metadata reads share the contact's fixed budget."
     (equal (gethash "name" manifest) package-name)))
 
 (defun eglotx-presets--walk-node-ancestors (origin probe)
-  "Walk at most 8 ancestors from ORIGIN until PROBE returns non-nil."
   (let ((directory origin)
         (remaining 8)
         found)
@@ -738,14 +729,6 @@ Build metadata is ignored.  A prerelease with the same numeric core remains
     (context bin-directories categories
              &key languages eslint-config-only
              biome-embedded-p biome-only-p biome-languages)
-  "Return intent-gated Web add-on backends from CATEGORIES in CONTEXT.
-
-BIN-DIRECTORIES provides project-local Node executables.  CATEGORIES is any
-subset of `(biome eslint tailwind graphql)', returned in that order.  LANGUAGES
-restricts returned add-ons when non-nil.  ESLINT-CONFIG-ONLY excludes
-`.eslintignore' from ESLint intent.  BIOME-EMBEDDED-P enforces Biome >= 2.3.0
-and selects full or partial embedded Biome support; BIOME-ONLY-P restricts Biome
-with `eglotx-presets--biome-addon-only' and optional BIOME-LANGUAGES."
   (let* ((root (eglotx-presets--context-root context))
          (directories (eglotx-presets--context-directories context))
          (biome-resolution
@@ -831,10 +814,7 @@ with `eglotx-presets--biome-addon-only' and optional BIOME-LANGUAGES."
              (t
               (list :name "biome"
                     :command (list biome "lsp-proxy")
-                    ;; Prefer the project's declared formatter over tsserver.
-                    ;; Priority also makes Biome the documented fallback for
-                    ;; unknown extension methods while it is active.
-                    :priority 120
+                    :priority eglotx-presets--formatter-priority
                     :required nil
                     :settings (eglotx-presets--biome-settings))))
             backends))
@@ -873,7 +853,6 @@ with `eglotx-presets--biome-addon-only' and optional BIOME-LANGUAGES."
 
 (defun eglotx-presets--embedded-web-addon-backends
     (context bin-directories language-id)
-  "Return intent-gated embedded Web add-ons for LANGUAGE-ID in CONTEXT."
   (eglotx-presets--web-addon-backends
    context bin-directories '(biome eslint tailwind graphql)
    :languages (list language-id)
@@ -1175,9 +1154,6 @@ the common preset-contact semantics documented by `eglotx-presets-mode'."
 (defun eglotx-presets--node-primary-contact
     (interactive project candidates missing-message add-on-categories
                  &rest addon-args)
-  "Materialize a Node primary from CANDIDATES plus ADD-ON-CATEGORIES.
-INTERACTIVE, PROJECT, and MISSING-MESSAGE follow preset-contact conventions.
-ADDON-ARGS are forwarded to `eglotx-presets--web-addon-backends'."
   (let* ((context (eglotx-presets--make-context project))
          (bin-directories (eglotx-presets--node-bin-directories context))
          (primary

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 CHEN Xian'an
 
 ;; Author: CHEN Xian'an <xianan.chen@gmail.com>
-;; Assisted-by: Codex:GPT-5
+;; Assisted-by: GPT, Gemini
 
 ;; This file is not part of GNU Emacs.
 
@@ -48,7 +48,6 @@
                          extension))))
 
 (defun eglotx-presets-go--config-name-rank (name)
-  "Return deterministic precedence rank for GolangCI config NAME."
   (let ((segments (eglotx-presets--config-name-segments name)))
     (cond ((and (string-prefix-p ".golangci." name)
                 (equal segments '("golangci")))

@@ -1,16 +1,8 @@
-;;; eglotx-structure-test.el --- Structural invariant checks  -*- lexical-binding: t; -*-
+;;; -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 CHEN Xian'an
 
 ;; This file is not part of GNU Emacs.
-
-;;; Commentary:
-
-;; Executable structural invariants replacing prose rules for lexical binding,
-;; symbol prefixes, autoload hygiene, shell/sync-wait avoidance, core/preset
-;; separation, hot-path defaults, release metadata, and documentation links.
-
-;;; Code:
 
 (require 'ert)
 (require 'cl-lib)
@@ -24,15 +16,13 @@
 (defconst eglotx-structure-test--root
   (file-name-directory
    (directory-file-name
-    (file-name-directory (or load-file-name buffer-file-name))))
-  "Absolute repository root used by the structural invariant tests.")
+    (file-name-directory (or load-file-name buffer-file-name)))))
 
 (defconst eglotx-structure--defining-forms
   '(defun defmacro defsubst cl-defun cl-defmacro cl-defsubst
      defvar defvar-local defcustom defconst
      defclass define-minor-mode define-globalized-minor-mode
-     defgroup define-error cl-defstruct defalias)
-  "Top-level Elisp defining forms checked for `eglotx-' symbol prefixes.")
+     defgroup define-error cl-defstruct defalias))
 
 (defconst eglotx-structure--forbidden-subprocess-symbols
   '(start-process-shell-command
@@ -47,12 +37,10 @@
     call-process-region
     start-process
     start-file-process
-    shell-quote-argument)
-  "Subprocess/shell symbols forbidden in runtime package Lisp files.")
+    shell-quote-argument))
 
 (defconst eglotx-structure--forbidden-shell-vars
-  '(shell-file-name shell-command-switch)
-  "Shell configuration variables forbidden in runtime package Lisp files.")
+  '(shell-file-name shell-command-switch))
 
 (defconst eglotx-structure--sync-wait-symbols
   '(accept-process-output
@@ -60,19 +48,16 @@
     sleep-for
     read-event
     recursive-edit
-    jsonrpc-request)
-  "Blocking/synchronous wait primitives disallowed outside explicit allowlists.")
+    jsonrpc-request))
 
 (defconst eglotx-structure--core-forbidden-strings
   '("node_modules" "package.json" "pyproject.toml" "go.mod" "Gemfile"
     "biome.json" "eslint.config" "ruff" "gopls" "sorbet"
     "basedpyright" "pyright" "typescript-language-server"
     "vue-language-server" "svelteserver" "astro-ls" "ngserver"
-    "tailwindcss-language-server" "tsserver/request" "tsserver/response")
-  "Ecosystem manifests, bins, servers, and bridge strings forbidden in core.")
+    "tailwindcss-language-server" "tsserver/request" "tsserver/response"))
 
 (defun eglotx-structure--read-forms (file)
-  "Read and return all top-level Lisp forms from FILE."
   (with-temp-buffer
     (insert-file-contents file)
     (goto-char (point-min))
@@ -83,7 +68,6 @@
         (end-of-file (nreverse forms))))))
 
 (defun eglotx-structure--flatten-top-level (form)
-  "Expand top-level grouping forms (`progn', `eval-*-compile') in FORM."
   (if (and (consp form)
            (memq (car form) '(progn eval-when-compile eval-and-compile))
            (proper-list-p form))
@@ -91,7 +75,6 @@
     (list form)))
 
 (defun eglotx-structure--defined-symbol (form)
-  "Return the primary symbol defined by top-level FORM, or nil."
   (when (and (consp form) (memq (car form) eglotx-structure--defining-forms))
     (let ((head (car form))
           (target (cadr form)))
@@ -104,7 +87,6 @@
           (car target)))))))
 
 (defun eglotx-structure--makefile-lisp-files (root)
-  "Parse `LISP_FILES' from ROOT/Makefile."
   (let ((makefile (expand-file-name "Makefile" root)))
     (with-temp-buffer
       (insert-file-contents makefile)
@@ -117,7 +99,6 @@
       (split-string (match-string 1) "[ \t]+" t))))
 
 (defun eglotx-structure--elpaignore-entries (root)
-  "Return normalized entries from ROOT/.elpaignore."
   (with-temp-buffer
     (insert-file-contents (expand-file-name ".elpaignore" root))
     (let (entries)
@@ -131,7 +112,6 @@
       (nreverse entries))))
 
 (defun eglotx-structure--check-lexical-binding (file)
-  "Return violations if FILE does not enable `lexical-binding' on line 1."
   (with-temp-buffer
     (insert-file-contents file nil 0 512)
     (goto-char (point-min))
@@ -142,7 +122,6 @@
                       file))))))
 
 (defun eglotx-structure--check-symbol-prefixes (file)
-  "Return prefix and autoload violations for runtime Elisp FILE."
   (let (violations)
     (dolist (raw (eglotx-structure--read-forms file))
       (dolist (form (eglotx-structure--flatten-top-level raw))
@@ -188,8 +167,17 @@
                   violations))))))
     (nreverse violations)))
 
+(defun eglotx-structure--cl-defmethod-body (form)
+  (let ((rest (cddr form)))
+    (while (and rest (symbolp (car rest)))
+      (setq rest (cdr rest)))
+    (let ((_arglist (car rest))
+          (body (cdr rest)))
+      (if (and (stringp (car body)) (cdr body))
+          (cdr body)
+        body))))
+
 (defun eglotx-structure--walk-code (form fn)
-  "Walk runtime code subforms of FORM, skipping docstrings, calling FN on each."
   (let ((recurse (lambda (sub) (eglotx-structure--walk-code sub fn))))
     (cond
      ((atom form)
@@ -217,15 +205,8 @@
             (funcall recurse sub)))))
      ((eq (car form) 'cl-defmethod)
       (when (proper-list-p form)
-        (let ((rest (cddr form)))
-          (while (and rest (symbolp (car rest)))
-            (setq rest (cdr rest)))
-          ;; Skip argument list.
-          (setq rest (cdr rest))
-          (when (and (stringp (car rest)) (cdr rest))
-            (setq rest (cdr rest)))
-          (dolist (sub rest)
-            (funcall recurse sub)))))
+        (dolist (sub (eglotx-structure--cl-defmethod-body form))
+          (funcall recurse sub))))
      ((memq (car form) '(defvar defvar-local defconst defcustom))
       (when (and (proper-list-p form) (>= (length form) 3))
         (funcall recurse (nth 2 form))
@@ -249,7 +230,6 @@
       (funcall recurse (cdr form))))))
 
 (defun eglotx-structure--extract-called-symbol (form)
-  "If FORM invokes or references a function symbol directly, return it."
   (when (consp form)
     (cond
      ((and (eq (car form) 'function)
@@ -267,8 +247,6 @@
       (car form)))))
 
 (defun eglotx-structure--check-subprocess-forms (file allow-make-process-p)
-  "Return violations for shell or subprocess primitives in FILE.
-When ALLOW-MAKE-PROCESS-P is nil, `make-process' calls are also rejected."
   (let (violations)
     (dolist (raw (eglotx-structure--read-forms file))
       (dolist (form (eglotx-structure--flatten-top-level raw))
@@ -296,8 +274,6 @@ When ALLOW-MAKE-PROCESS-P is nil, `make-process' calls are also rejected."
     (nreverse violations)))
 
 (defun eglotx-structure--check-sync-wait-forms (file &optional allowed-pairs)
-  "Return violations for synchronous wait primitives in FILE.
-ALLOWED-PAIRS is an alist of (TOP-SYMBOL . PRIMITIVE) exemptions."
   (let (violations)
     (dolist (raw (eglotx-structure--read-forms file))
       (dolist (form (eglotx-structure--flatten-top-level raw))
@@ -314,7 +290,6 @@ ALLOWED-PAIRS is an alist of (TOP-SYMBOL . PRIMITIVE) exemptions."
     (nreverse violations)))
 
 (defun eglotx-structure--check-core-purity (file)
-  "Return policy-leak violations for core FILE (`eglotx.el')."
   (let (violations)
     (dolist (raw (eglotx-structure--read-forms file))
       (dolist (form (eglotx-structure--flatten-top-level raw))
@@ -340,7 +315,6 @@ ALLOWED-PAIRS is an alist of (TOP-SYMBOL . PRIMITIVE) exemptions."
     (nreverse violations)))
 
 (defun eglotx-structure--walk-all-symbols (form fn)
-  "Visit every symbol in FORM, including quoted data, calling FN."
   (cond
    ((symbolp form) (funcall fn form))
    ((consp form)
@@ -348,8 +322,6 @@ ALLOWED-PAIRS is an alist of (TOP-SYMBOL . PRIMITIVE) exemptions."
     (eglotx-structure--walk-all-symbols (cdr form) fn))))
 
 (defun eglotx-structure--check-private-core-refs (file &optional allowed-syms)
-  "Return violations when non-core FILE references `eglotx--*' core symbols.
-ALLOWED-SYMS lists explicitly exempted private core symbols."
   (let (violations)
     (dolist (raw (eglotx-structure--read-forms file))
       (let ((top-sym (or (eglotx-structure--defined-symbol raw)
@@ -366,7 +338,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
     (nreverse violations)))
 
 (defun eglotx-structure--check-release-invariants (root)
-  "Return packaging, version, and `.elpaignore' violations for ROOT."
   (let* ((eglotx-file (expand-file-name "eglotx.el" root))
          (changelog-file (expand-file-name "CHANGELOG.md" root))
          (readme-file (expand-file-name "README.md" root))
@@ -455,7 +426,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
     (nreverse violations)))
 
 (defun eglotx-structure--check-doc-links (file)
-  "Return broken relative Markdown link violations in FILE."
   (let ((dir (file-name-directory (expand-file-name file)))
         violations)
     (with-temp-buffer
@@ -472,7 +442,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
                   (while (string-match "\\[[^]\n]+\\](\\([^)\n]+\\))" line pos)
                     (setq pos (match-end 0))
                     (let ((raw-target (string-trim (match-string 1 line))))
-                      ;; Drop optional Markdown link title: (path "title").
                       (when (string-match "\\`\\([^ \t]+\\)[ \t]+\".*\"\\'" raw-target)
                         (setq raw-target (match-string 1 raw-target)))
                       (unless (string-match-p "\\`\\(https?://\\|mailto:\\|#\\)" raw-target)
@@ -486,12 +455,10 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
     (nreverse violations)))
 
 (defun eglotx-structure--runtime-lisp-files (root)
-  "Return absolute paths of `LISP_FILES' under ROOT."
   (mapcar (lambda (rel) (expand-file-name rel root))
           (eglotx-structure--makefile-lisp-files root)))
 
 (defun eglotx-structure--all-elisp-files (root)
-  "Return all non-fixture `.el' files checked for lexical binding under ROOT."
   (cl-loop for subdir in '("" "test" "benchmark" "ci")
            for dir = (if (string-empty-p subdir) root
                        (expand-file-name subdir root))
@@ -499,7 +466,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
            append (sort (directory-files dir t "\\.el\\'" t) #'string<)))
 
 (ert-deftest eglotx-structure-lexical-binding ()
-  "All source, test, benchmark, and CI files use lexical binding and compile in `Makefile'."
   (let* ((root eglotx-structure-test--root)
          (expected-lisp (sort (directory-files root nil "\\`eglotx.*\\.el\\'")
                               #'string<))
@@ -514,7 +480,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
     (should-not violations)))
 
 (ert-deftest eglotx-structure-symbol-prefixes-and-autoloads ()
-  "Package symbols use `eglotx-' prefixes and autoloads expose only public symbols."
   (let ((violations
          (cl-mapcan #'eglotx-structure--check-symbol-prefixes
                     (eglotx-structure--runtime-lisp-files
@@ -522,7 +487,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
     (should-not violations)))
 
 (ert-deftest eglotx-structure-no-shell-or-subprocess-shortcuts ()
-  "Runtime Lisp never routes commands through a shell or spawns processes outside core."
   (let ((violations
          (cl-mapcan
           (lambda (file)
@@ -533,7 +497,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
     (should-not violations)))
 
 (ert-deftest eglotx-structure-no-sync-wait-outside-teardown ()
-  "Runtime Lisp never blocks on synchronous process/JSON-RPC waits outside teardown."
   (let ((violations
          (cl-mapcan
           (lambda (file)
@@ -546,7 +509,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
     (should-not violations)))
 
 (ert-deftest eglotx-structure-core-is-policy-free-and-one-way ()
-  "`eglotx.el' has no ecosystem policy or contact mutation; presets avoid private core."
   (let* ((root eglotx-structure-test--root)
          (core (expand-file-name "eglotx.el" root))
          (non-core (cl-remove-if
@@ -588,7 +550,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
                    status (buffer-string))))))))
 
 (ert-deftest eglotx-structure-default-hot-path-bounds ()
-  "Hot-path logging, timeout, and discovery caps match documented safe defaults."
   (should (eql (default-value 'eglotx-backend-events-buffer-size) 0))
   (should (eql (default-value 'eglotx-backend-stderr-buffer-size) 65536))
   (should (eql (default-value 'eglotx-shutdown-timeout) 1.5))
@@ -599,12 +560,10 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
   (should (eql eglotx-presets-python--executable-ancestor-limit 8)))
 
 (ert-deftest eglotx-structure-release-and-packaging-invariants ()
-  "Version header, Changelog, README recipes, `.elpaignore', and CI minimums agree."
   (should-not (eglotx-structure--check-release-invariants
                eglotx-structure-test--root)))
 
 (ert-deftest eglotx-structure-fixtures-and-doc-links ()
-  "Every fixture under `test/projects/' is tested and in-scope doc links resolve."
   (let* ((root eglotx-structure-test--root)
          (projects-dir (expand-file-name "test/projects" root))
          (test-dir (expand-file-name "test" root))
@@ -635,7 +594,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
     (should-not violations)))
 
 (ert-deftest eglotx-structure-checks-reject-violations ()
-  "Negative self-test proving every structural validator rejects real violations."
   (let ((tmp (file-name-as-directory
               (make-temp-file "eglotx-structure-neg-" t))))
     (unwind-protect
@@ -644,10 +602,8 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
                         (make-directory (file-name-directory path) t)
                         (write-region contents nil path nil 'silent)
                         path)))
-          ;; 1. Missing lexical-binding cookie.
           (let ((f (write-tmp "no-lex.el" ";;; no-lex.el --- test\n(defun eglotx-ok () nil)\n")))
             (should (eglotx-structure--check-lexical-binding f)))
-          ;; 2. Unprefixed symbol and autoload on private `--' symbol.
           (let ((f (write-tmp "bad-prefix.el"
                               (concat ";;; bad-prefix.el  -*- lexical-binding: t; -*-\n"
                                       "(defun bad-helper () nil)\n"
@@ -655,7 +611,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
                                       "(defun eglotx--secret () nil)\n"))))
             (let ((errs (eglotx-structure--check-symbol-prefixes f)))
               (should (= (length errs) 2))))
-          ;; 3. Shell command, call-process function ref, and make-process outside core.
           (let ((f (write-tmp "bad-proc.el"
                               (concat ";;; bad-proc.el  -*- lexical-binding: t; -*-\n"
                                       "(defun eglotx-bad ()\n"
@@ -663,7 +618,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
                                       "  (funcall #'call-process \"true\")\n"
                                       "  (make-process :name \"x\" :command '(\"x\")))\n"))))
             (should (= (length (eglotx-structure--check-subprocess-forms f nil)) 3)))
-          ;; 4. Synchronous wait outside teardown, while allowing advice on `'jsonrpc-request'.
           (let ((f (write-tmp "bad-wait.el"
                               (concat ";;; bad-wait.el  -*- lexical-binding: t; -*-\n"
                                       "(defun eglotx-adv () (advice-add 'jsonrpc-request :around #'ignore))\n"
@@ -673,7 +627,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
             (should (= (length (eglotx-structure--check-sync-wait-forms
                                 f '((eglotx--close-backends . accept-process-output))))
                        2)))
-          ;; 5. Policy leak in core (while ignoring string inside docstring).
           (let ((f (write-tmp "bad-core.el"
                               (concat ";;; bad-core.el  -*- lexical-binding: t; -*-\n"
                                       "(require 'eglotx-presets)\n"
@@ -683,12 +636,10 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
                                       "(defun eglotx-bad-core ()\n"
                                       "  (list eglot-server-programs \"node_modules\"))\n"))))
             (should (= (length (eglotx-structure--check-core-purity f)) 3)))
-          ;; 6. Preset referencing private core symbol.
           (let ((f (write-tmp "bad-priv.el"
                               (concat ";;; bad-priv.el  -*- lexical-binding: t; -*-\n"
                                       "(defun eglotx-presets-bad (s) (eglotx--secret s))\n"))))
             (should (= (length (eglotx-structure--check-private-core-refs f)) 1)))
-          ;; 7. Release/packaging drift (Version, Unreleased, .elpaignore, Package-Requires).
           (let ((rel-root (file-name-as-directory (expand-file-name "rel" tmp))))
             (write-tmp "rel/eglotx.el"
                        ";; Version: 0.9.9\n;; Package-Requires: ((emacs \"29.1\") (eglot \"1.20\") (jsonrpc \"1.0.29\"))\n")
@@ -700,7 +651,6 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
                        "(defconst eglotx-ci--minimum-packages '((jsonrpc . (1 0 29)) (eglot . (1 24))))\n")
             (let ((errs (eglotx-structure--check-release-invariants rel-root)))
               (should (>= (length errs) 5))))
-          ;; 8. Broken relative Markdown link (ignoring fenced code block links).
           (let ((f (write-tmp "bad-doc.md"
                               (concat "# Doc\n\n"
                                       "```markdown\n[ignored](missing-in-fence.md)\n```\n\n"
@@ -709,4 +659,3 @@ ALLOWED-SYMS lists explicitly exempted private core symbols."
       (delete-directory tmp t))))
 
 (provide 'eglotx-structure-test)
-;;; eglotx-structure-test.el ends here

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 CHEN Xian'an
 
 ;; Author: CHEN Xian'an <xianan.chen@gmail.com>
-;; Assisted-by: Codex:GPT-5
+;; Assisted-by: GPT, Gemini
 
 ;; This file is not part of GNU Emacs.
 
@@ -31,8 +31,7 @@
 (defconst eglotx-presets-ruby--primary-candidates
   '((:id ruby-lsp :name "ruby-lsp" :program "ruby-lsp" :arguments nil)
     (:id solargraph :name "solargraph"
-     :program "solargraph" :arguments ("stdio")))
-  "Ordered Ruby primary language-server alternatives.")
+     :program "solargraph" :arguments ("stdio"))))
 
 (defconst eglotx-presets-ruby--sorbet-only
   (append

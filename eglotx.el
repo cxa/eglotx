@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 CHEN Xian'an
 
 ;; Author: CHEN Xian'an <xianan.chen@gmail.com>
-;; Assisted-by: Codex:GPT-5
+;; Assisted-by: GPT, Gemini
 ;; Maintainer: CHEN Xian'an <xianan.chen@gmail.com>
 ;; Version: 0.1.6
 ;; Package-Requires: ((emacs "29.1") (eglot "1.24") (jsonrpc "1.0.29"))
@@ -62,7 +62,6 @@
   :prefix "eglotx-")
 
 (defun eglotx--finite-number-p (value)
-  "Return non-nil when VALUE is a finite number."
   (or (integerp value)
       (and (floatp value) (not (isnan value)) (< (abs value) 1.0e+INF))))
 
@@ -254,15 +253,12 @@ limit is per facade and independent from ordinary Eglot requests."
   'eglotx-error)
 
 (cl-defstruct eglotx--dll-node
-  "Base link fields for intrusive O(1) hash-indexed lists."
   previous next)
 
 (cl-defstruct eglotx--dll
-  "Base doubly-linked list paired with an O(1) hash index."
   nodes head tail)
 
 (cl-defsubst eglotx--dll-unlink (dll node)
-  "Detach NODE from DLL in O(1)."
   (let ((prev (eglotx--dll-node-previous node))
         (next (eglotx--dll-node-next node)))
     (if prev (setf (eglotx--dll-node-next prev) next)
@@ -273,7 +269,6 @@ limit is per facade and independent from ordinary Eglot requests."
           (eglotx--dll-node-next node) nil)))
 
 (cl-defsubst eglotx--dll-push-front (dll node)
-  "Insert detached NODE at the head of DLL."
   (let ((head (eglotx--dll-head dll)))
     (setf (eglotx--dll-node-next node) head)
     (when head (setf (eglotx--dll-node-previous head) node))
@@ -281,7 +276,6 @@ limit is per facade and independent from ordinary Eglot requests."
     (unless (eglotx--dll-tail dll) (setf (eglotx--dll-tail dll) node))))
 
 (cl-defsubst eglotx--dll-push-back (dll node)
-  "Append detached NODE at the tail of DLL."
   (let ((tail (eglotx--dll-tail dll)))
     (setf (eglotx--dll-node-previous node) tail)
     (if tail (setf (eglotx--dll-node-next tail) node)
@@ -289,7 +283,6 @@ limit is per facade and independent from ordinary Eglot requests."
     (setf (eglotx--dll-tail dll) node)))
 
 (defun eglotx--dll-clear (dll)
-  "Discard every key and link in DLL."
   (clrhash (eglotx--dll-nodes dll))
   (setf (eglotx--dll-head dll) nil (eglotx--dll-tail dll) nil))
 
@@ -299,8 +292,7 @@ limit is per facade and independent from ordinary Eglot requests."
   key)
 
 (cl-defstruct (eglotx--ledger (:include eglotx--dll)
-                              (:constructor eglotx--ledger-create))
-  "An O(1) keyed ledger with deterministic FIFO retirement order.")
+                              (:constructor eglotx--ledger-create)))
 
 (defun eglotx--make-ledger ()
   "Return an empty exact ledger."
@@ -350,7 +342,6 @@ limit is per facade and independent from ordinary Eglot requests."
   (count 0))
 
 (defun eglotx--owner-cache-clear (cache)
-  "Reset all entries in owner CACHE."
   (when cache
     (eglotx--dll-clear cache)
     (setf (eglotx--owner-cache-count cache) 0)))
@@ -598,8 +589,7 @@ request dispatcher, so Eglotx captures it at the receive boundary.")
         (when-let* ((cap (plist-get policy :capability))
                     ((not (plist-get policy :resolve)))
                     ((not (gethash cap table))))
-          (puthash cap (car entry) table)))))
-  "Constant-time map from capability keyword to primary request method.")
+          (puthash cap (car entry) table))))))
 
 (defconst eglotx--capability-resolve-method-table
   (let ((table (make-hash-table :test #'eq)))
@@ -607,8 +597,7 @@ request dispatcher, so Eglotx captures it at the receive boundary.")
       (let ((policy (cdr entry)))
         (when-let* ((cap (plist-get policy :capability))
                     ((plist-get policy :resolve)))
-          (puthash cap (car entry) table)))))
-  "Constant-time map from capability keyword to resolve method.")
+          (puthash cap (car entry) table))))))
 
 (defconst eglotx--known-capability-table
   (let ((table (make-hash-table :test #'eq)))
@@ -617,14 +606,12 @@ request dispatcher, so Eglotx captures it at the receive boundary.")
       (puthash cap t table))
     (dolist (entry eglotx--method-policies table)
       (when-let* ((cap (plist-get (cdr entry) :capability)))
-        (puthash cap t table))))
-  "Constant-time set of capabilities with an explicit Eglotx policy.")
+        (puthash cap t table)))))
 
 (defconst eglotx--owner-route-methods
   (cl-loop for entry in eglotx--method-policies
            when (eq (plist-get (cdr entry) :route) 'owner)
-           collect (car entry))
-  "LSP methods routed by owned parameter tokens.")
+           collect (car entry)))
 
 (defconst eglotx--lifecycle-methods
   '(:initialize :initialized :shutdown :exit :$/cancelRequest)
@@ -669,8 +656,7 @@ request dispatcher, so Eglotx captures it at the receive boundary.")
   "Static server capability to LSP registration-method mapping.")
 
 (defconst eglotx--static-registration-capabilities
-  (mapcar #'car eglotx--static-registration-method-map)
-  "Server capabilities whose option object may contain a child-local `:id'.")
+  (mapcar #'car eglotx--static-registration-method-map))
 
 (defconst eglotx--document-selector-method-map
   (append
@@ -709,8 +695,7 @@ cannot carry a connection-local `:id'.")
                     :window/logMessage :window/showMessage
                     :$/progress :$/streamDiagnostics))
         (seed kw)))
-    table)
-  "Memoized symbol -> keyword method key cache.")
+    table))
 
 (defconst eglotx--string-method-key-table
   (let ((table (make-hash-table :test #'equal)))
@@ -718,11 +703,9 @@ cannot carry a connection-local `:id'.")
                (when (keywordp k)
                  (puthash (substring (symbol-name k) 1) v table)))
              eglotx--symbol-method-key-table)
-    table)
-  "Memoized string -> keyword method key cache.")
+    table))
 
-(defvar eglotx--glob-predicate-cache (make-hash-table :test #'equal)
-  "Bounded cache from glob pattern string to compiled predicate.")
+(defvar eglotx--glob-predicate-cache (make-hash-table :test #'equal))
 
 (defconst eglotx--empty-provider 'eglotx--empty-provider
   "Internal marker for a present capability whose JSON object was empty.")
@@ -2154,8 +2137,6 @@ the document has not supplied a language ID, and nil for non-document traffic."
         (zerop (hash-table-count table))
         (let ((selector (gethash capability table eglotx--missing-value)))
           (or (eq selector eglotx--missing-value)
-              ;; Global refresh and workspace requests legitimately omit one URI;
-              ;; their provider contribution remains active for its selected domain.
               (null (eglotx--params-uri params))
               (eglotx--document-selector-matches-p server selector params))))))
 
@@ -2199,7 +2180,6 @@ SERVER and PARAMS enable initialize-time document-selector filtering."
               t)))))))
 
 (defun eglotx--sequence-member-p (item sequence)
-  "Return non-nil when ITEM is `equal' to an element of vector/list SEQUENCE."
   (if (vectorp sequence)
       (let ((len (length sequence)) (i 0) found)
         (while (and (not found) (< i len))
@@ -2566,7 +2546,6 @@ CONTEXT describes the adapter operation in diagnostics."
         :error)))))
 
 (defun eglotx--cancel-connection-request (connection child-id)
-  "Cancel CHILD-ID on running CONNECTION."
   (when (and child-id connection (jsonrpc-running-p connection))
     (jsonrpc--remove connection child-id)
     (ignore-errors
@@ -3258,8 +3237,6 @@ Pass CLEANUP through to each backend and the superclass implementation."
               (dolist (req (hash-table-values (eglotx--direct-requests server)))
                 (eglotx--finalize-direct-request
                  server (eglotx--direct-request-token req) 'cancel nil t))
-              ;; A required-child crash is already an unrecoverable protocol failure;
-              ;; terminate siblings before jsonrpc.el's grace-period wait.
               (eglotx--close-backends server cleanup force)
               (maphash (lambda (_uri document)
                          (eglotx--forget-document-tokens server document))
@@ -3345,7 +3322,6 @@ Pass CLEANUP through to each backend and the superclass implementation."
            ok))))
 
 (defun eglotx--map-sequence (fn seq)
-  "Map FN over SEQ, preserving vector vs non-object list shape."
   (cond
    ((vectorp seq)
     (let* ((len (length seq))
@@ -3961,7 +3937,6 @@ PRESERVED is an optional token set retained across a document mutation."
     token))
 
 (defun eglotx--transform-command-object (server backend object uri tag-p)
-  "Tag (when TAG-P) or restore command IDs in OBJECT for BACKEND on SERVER."
   (if (not (listp object))
       object
     (let ((copy (copy-sequence object))
@@ -3995,11 +3970,9 @@ PRESERVED is an optional token set retained across a document mutation."
       copy)))
 
 (defun eglotx--tag-command-object (server backend object uri)
-  "Namespace command in OBJECT for BACKEND within SERVER and associate URI."
   (eglotx--transform-command-object server backend object uri t))
 
 (defun eglotx--ensure-segment-overrides (segment)
-  "Return SEGMENT's lazily allocated per-item override vector."
   (or (eglotx--completion-segment-data segment)
       (setf (eglotx--completion-segment-data segment)
             (make-vector (- (eglotx--completion-segment-end segment)
@@ -4275,7 +4248,6 @@ original compact batch has already left the retention ring."
 
 (defun eglotx--unlink-progress-mapping
     (backend forward-key reverse-key)
-  "Remove bidirectional progress keys FORWARD-KEY and REVERSE-KEY on BACKEND."
   (let ((forward (eglotx--backend-progress-forward backend))
         (reverse (eglotx--backend-progress-reverse backend)))
     (when (equal (gethash forward-key forward) reverse-key)
@@ -4454,7 +4426,6 @@ Use LABEL in protocol errors."
      (error "Cannot convert LSP URI %S" uri))))
 
 (defun eglotx--compile-glob (pattern)
-  "Return a compiled predicate for glob PATTERN, using a bounded cache."
   (or (gethash pattern eglotx--glob-predicate-cache)
       (progn
         (when (>= (hash-table-count eglotx--glob-predicate-cache) 4096)
@@ -4558,7 +4529,6 @@ Nil means the protocol's universal null selector."
           :kind kind)))
 
 (defun eglotx--compile-file-watcher (server watcher)
-  "Compile one normalized LSP file WATCHER for SERVER into an `eglotx--watcher'."
   (let* ((glob (plist-get watcher :globPattern))
          (base-uri (and (listp glob) (plist-get glob :baseUri)))
          (pattern (if base-uri (plist-get glob :pattern) glob))
@@ -4588,9 +4558,6 @@ Nil means the protocol's universal null selector."
 
 (defun eglotx--collect-file-watch-state
     (server &optional staged-backend staged-registrations enforce-limit-p)
-  "Return (WATCHERS . SELECTORS) for SERVER logical registrations.
-When STAGED-BACKEND is non-nil, use STAGED-REGISTRATIONS for that backend.
-When ENFORCE-LIMIT-P is non-nil, enforce `eglotx-file-watcher-limit'."
   (let ((selectors (make-hash-table :test #'eq))
         (physical-seen (make-hash-table :test #'equal))
         (watcher-count 0)
@@ -4780,7 +4747,6 @@ historical LSP misspelling accepted by Eglot."
      (if register-p "Registrations" "Unregistrations"))))
 
 (defun eglotx--watchers-match-p (raw-watchers active-watchers)
-  "Validate RAW-WATCHERS without allocation and compare to ACTIVE-WATCHERS."
   (let* ((vec-p (vectorp raw-watchers))
          (len (length raw-watchers)))
     (and (= len (length active-watchers))
@@ -5118,7 +5084,6 @@ affecting any facade request or other child connection."
 ;; Document synchronization and notifications.
 
 (defun eglotx--valid-lsp-position-fields (position)
-  "Return (LINE . COLUMN) from valid LSP POSITION, or signal `eglotx-error'."
   (let ((line (if (and (listp position) (plist-member position :line))
                   (plist-get position :line)
                 0))
@@ -5153,7 +5118,6 @@ affecting any facade request or other child connection."
     index))
 
 (defun eglotx--buffer-advance-utf16 (column)
-  "Advance point by COLUMN UTF-16 code units along the current line."
   (let ((eol (line-end-position))
         (rem column))
     (while (> rem 0)
@@ -5300,7 +5264,6 @@ Send PARAMS when PARAMS-PRESENT-P is non-nil; otherwise omit them."
       relative)))
 
 (defun eglotx--route-watched-files (server method params)
-  "Route watched-file METHOD and PARAMS only to matching SERVER owners."
   (let* ((changes (or (plist-get params :changes) []))
          (count (length changes))
          (project-dir (eglotx--project-directory server))
@@ -5414,7 +5377,6 @@ provider for that operation."
     epoch))
 
 (defun eglotx--retire-closed-document-mutation-epoch (server identity)
-  "Record closed IDENTITY in SERVER's bounded mutation-epoch ring."
   (let ((ring (eglotx--document-mutation-epoch-ring server))
         (table (eglotx--document-mutation-epochs server)))
     (when (= (ring-length ring) (ring-size ring))
@@ -5669,7 +5631,6 @@ Unknown, malformed, late, and out-of-order notifications are consumed."
            (_ nil)))))
 
 (defun eglotx--valid-position (pos)
-  "Validate LSP Position POS and return (LINE . COLUMN), or nil."
   (let ((len (and (consp pos) (proper-list-p pos))))
     (when (and len (zerop (logand len 1)))
       (let ((tail pos)
@@ -5688,7 +5649,6 @@ Unknown, malformed, late, and out-of-order notifications are consumed."
           (cons line col))))))
 
 (defun eglotx--validate-range-fields (value name field)
-  "Validate LSP Range VALUE for symbol NAME FIELD and return [sl sc el ec]."
   (let ((len (and (consp value) (proper-list-p value)))
         (err (lambda ()
                (signal 'eglotx-error
@@ -5991,7 +5951,6 @@ When REMOVE-P is non-nil, also remove its URI lookup entry."
       node)))
 
 (defun eglotx--prune-eglot-list-only-diagnostics (server uris &optional any-p)
-  "Remove SERVER's exact unopened URIS entries from Eglot/Flymake state."
   (when (and uris (boundp 'flymake-list-only-diagnostics)
              flymake-list-only-diagnostics)
     (let ((single (and (stringp uris) uris))
@@ -6014,7 +5973,6 @@ When REMOVE-P is non-nil, also remove its URI lookup entry."
                flymake-list-only-diagnostics))))))
 
 (defun eglotx--prune-eglot-list-only-diagnostic (server uri &optional any-p)
-  "Remove SERVER's exact unopened URI entry from Eglot/Flymake state."
   (eglotx--prune-eglot-list-only-diagnostics server uri any-p))
 
 (defun eglotx--evict-unopened-diagnostic-uri (server node)
@@ -6138,8 +6096,6 @@ Use optional MODALITY to distinguish independent diagnostic snapshots."
   (let ((remaining eglotx-max-diagnostics)
         chunks)
     (dolist (backend (eglotx--backends server))
-      ;; A backend negotiated for pull diagnostics does not contribute its
-      ;; ordinary publishDiagnostics snapshot.
       (when (or (null remaining) (> remaining 0))
         (unless (eglotx--backend-pull-diagnostics-p
                  backend server (list :textDocument (list :uri uri)))
@@ -6244,8 +6200,6 @@ ID is not available to the facade."
 
 (defun eglotx--publish-diagnostics
     (server backend params &optional defer-aggregate-p)
-  "Handle diagnostic PARAMS from BACKEND through SERVER.
-DEFER-AGGREGATE-P updates state but lets a caller coalesce client dispatch."
   (setq params (eglotx--normalize-diagnostic-params server params))
   (when (eglotx--backend-diagnostic-language-p server backend params)
     (let* ((wire-diagnostics
@@ -6348,15 +6302,10 @@ DEFER-AGGREGATE-P updates state but lets a caller coalesce client dispatch."
                             (eglotx--document-mutation-epochs server)))
                           (or (null queued-document)
                               (= queued-generation current-generation)))))
-                   ;; didOpen/didChange/didClose invalidate publications
-                   ;; queued against an older document identity.
                    (when (and
                           (memq (eglotx--backend-state backend)
                                 '(running ready))
                           exact-lifecycle-p)
-                     ;; Ordinary child faults are isolated per publication.
-                     ;; The outer unwind below preserves the remaining queue
-                     ;; across every other kind of non-local exit.
                      (condition-case err
                          (if (eglotx--stream-diagnostics-for-uri-p
                               server uri)
@@ -6579,7 +6528,6 @@ event-loop queue."
   (cl-find-if #'eglotx--truthy-p values))
 
 (defun eglotx--merge-resolving-provider (pairs &optional union-fields)
-  "Merge resolving provider PAIRS, optionally combining UNION-FIELDS."
   (let ((result (when-let* ((pair (cl-find-if
                                    (lambda (entry)
                                      (eglotx--json-object-p (cdr entry)))
@@ -6741,8 +6689,7 @@ event-loop queue."
      :callHierarchy/incomingCalls :callHierarchy/outgoingCalls)
     (:typeHierarchyProvider
      :textDocument/prepareTypeHierarchy
-     :typeHierarchy/supertypes :typeHierarchy/subtypes))
-  "Composite capabilities requiring all component methods to be allowed.")
+     :typeHierarchy/supertypes :typeHierarchy/subtypes)))
 
 (defun eglotx--sanitize-capability-value (backend capability value)
   "Adjust CAPABILITY VALUE for BACKEND's explicit method restrictions."
@@ -6968,7 +6915,6 @@ event-loop queue."
          (not (eglotx--json-false-p (plist-get operations key))))))
 
 (defun eglotx--select-singleton-pair (server methods pairs pred)
-  "Return (PINNED . SELECTED) from PAIRS for singleton METHODS in SERVER."
   (let* ((pinned (seq-some
                   (lambda (m) (gethash m (eglotx--singleton-providers server)))
                   methods))
@@ -7094,6 +7040,15 @@ event-loop queue."
           (puthash :textDocument/semanticTokens/range backend table)))
       (copy-tree provider))))
 
+(defun eglotx--combine-unknown-capability (server pairs)
+  (when-let* ((primary (seq-find #'eglotx--backend-running-p
+                                 (eglotx--backends server)))
+              ((null (eglotx--backend-only primary)))
+              (pair (assq primary pairs))
+              ((eglotx--truthy-p (cdr pair)))
+              ((eglotx--backend-covers-facade-p server primary)))
+    (copy-tree (cdr pair))))
+
 (defun eglotx--combine-capability (server capability pairs)
   "Combine CAPABILITY PAIRS for SERVER using capability-specific semantics."
   (pcase capability
@@ -7140,17 +7095,7 @@ event-loop queue."
     (_
      (if (gethash capability eglotx--known-capability-table)
          (copy-tree (eglotx--first-truthy (mapcar #'cdr pairs)))
-       ;; Unknown and experimental methods follow the primary backend, so do
-       ;; not advertise a secondary-only capability (or one on a `:only'-
-       ;; restricted backend) that would cross-route.
-       (when-let* ((primary
-                    (seq-find #'eglotx--backend-running-p
-                              (eglotx--backends server)))
-                   ((null (eglotx--backend-only primary)))
-                   (pair (assq primary pairs))
-                   ((eglotx--truthy-p (cdr pair)))
-                   ((eglotx--backend-covers-facade-p server primary)))
-         (copy-tree (cdr pair)))))))
+       (eglotx--combine-unknown-capability server pairs)))))
 
 (defun eglotx--combine-capabilities (server backends)
   "Combine BACKENDS capabilities into SERVER's deterministic facade."
@@ -7302,7 +7247,6 @@ child `data' can never replace its saved routing cookie with a facade token."
         merged))))
 
 (defun eglotx--collect-unique-outcomes (outcomes transform-fn &optional key-fn)
-  "Collect deduplicated OUTCOMES items into a vector via TRANSFORM-FN."
   (let ((seen (make-hash-table :test #'equal))
         result)
     (dolist (pair outcomes)
@@ -7513,7 +7457,6 @@ backend-priority order owns the item."
                         (setq has-cmd t cmd-val (cadr tail)))))
                     (setq tail (cddr tail)))
                   (if (and (not has-data) (not has-cmd) (not eager-p))
-                      ;; Fast path: share immutable item spine without copying.
                       (aset output index (cons :data (cons seg-token item)))
                     (let* ((tok (if has-data
                                     (let ((s (format "%s%d" prefix index)))
@@ -7757,8 +7700,6 @@ backend-priority order owns the item."
                  (eglotx--document-mutation-epochs server)
                  (eglotx--document-mutation-floor server))
         (or (eglotx--request-document-mutation-epoch request)
-            ;; Unit-level callers which construct a request directly have no
-            ;; asynchronous dispatch boundary and therefore observe now.
             (eglotx--document-mutation-epoch server)))))
 
 (defun eglotx--merge-diagnostic-results (server request outcomes)
@@ -7857,7 +7798,6 @@ backend-priority order owns the item."
                   (append (list :kind "full" :items visible)
                           (when related-result-id
                             (list :resultId related-result-id)))))
-            ;; Push key then value so one final reversal restores plist order.
             (push wire-key related)
             (push report related)))
         (append (list :kind "full" :items merged-items)

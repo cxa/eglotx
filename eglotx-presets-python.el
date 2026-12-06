@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 CHEN Xian'an
 
 ;; Author: CHEN Xian'an <xianan.chen@gmail.com>
-;; Assisted-by: Codex:GPT-5
+;; Assisted-by: GPT, Gemini
 
 ;; This file is not part of GNU Emacs.
 
@@ -64,29 +64,22 @@ The project root remains a final probe when it is outside this prefix.")
 (defconst eglotx-presets-python--config-file-ids
   '(("ty.toml" ty)
     ("pyrefly.toml" pyrefly)
-    ("pyrightconfig.json" basedpyright pyright))
-  "Mapping from server-specific config files to Python primary IDs.")
+    ("pyrightconfig.json" basedpyright pyright)))
 
 (defconst eglotx-presets-python--pyproject-section-ids
   '(("tool.ty" ty)
     ("tool.pyrefly" pyrefly)
     ("tool.basedpyright" basedpyright)
     ("tool.pyright" basedpyright pyright)
-    ("tool.pylsp" pylsp))
-  "Mapping from `pyproject.toml' sections to Python primary IDs.")
+    ("tool.pylsp" pylsp)))
 
 (defun eglotx-presets-python--bin-directories (context)
-  "Return fixed virtual-environment executable directories for CONTEXT."
   (eglotx-presets--bin-directories
    context
    '(".venv/bin/" "venv/bin/" ".venv/Scripts/" "venv/Scripts/")
    eglotx-presets-python--executable-ancestor-limit))
 
 (defun eglotx-presets-python--scan-toml-line (line multiline)
-  "Scan TOML LINE given active MULTILINE string delimiter.
-MULTILINE is `basic', `literal', or nil.  Strip `#...' comments outside
-strings, track triple-quoted multiline strings, and count `[' / `]' nesting
-outside strings and comments.  Return (CODE NEXT-MULTILINE BRACKET-DELTA)."
   (let ((len (length line))
         (index 0)
         (bracket-delta 0)
@@ -291,8 +284,6 @@ tie-breaker when one directory configures compatible alternatives."
                   (resolution
                    (eglotx-presets--select-primary
                     context candidates bin-directories)))
-        ;; A configured project-local compatible server still outranks every
-        ;; PATH alternative across the candidate set for this nearest config.
         (throw 'selected resolution)))))
 
 (defun eglotx-presets-python--select-primary (context bin-directories)
