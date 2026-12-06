@@ -6,6 +6,46 @@ All notable changes to Eglotx are documented in this file. The project uses
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-06
+
+### Fixed
+
+- Validate finite numeric values (rejecting NaN and infinity) for timeouts,
+  shutdown grace, backend priorities, and custom-variable safety predicates.
+- Scope synchronous JSON-RPC request-ID capture to the initiating
+  `eglotx-server` instance and clear the capture flag immediately on match.
+- Reject reversed LSP content-change ranges and malformed or reversed
+  `SymbolInformation` `location.range` entries.
+- Preserve case-insensitive local root prefix matching in preset discovery
+  via `file-equal-p`, handle inline `#` comments, multiline strings, CRLF
+  line endings, and nested brackets when scanning `pyproject.toml`, and use
+  deterministic GolangCI config ranking.
+
+### Changed
+
+- Optimize protocol and preset hot paths across content changes, file-watch
+  reconciliation, plist deletion, diagnostic pruning, completions, symbol
+  validation, and preset matching; deduplicate shared helpers and remove
+  dead code.
+- Prune duplicated implementation prose from internal documentation and
+  checklists while keeping judgment rules, design rationales, non-goals,
+  and operational/security guardrails; document the `eglotx--notify-backend`
+  preset boundary exception and dynamic CI matrix.
+- Remove redundant comments and non-public docstrings introduced since
+  `0.1.6`, and extract small helper functions and
+  `eglotx-presets--formatter-priority` for readability.
+- Update `Assisted-by:` headers in package Elisp files from `Codex:GPT-5`
+  to `GPT, Gemini`.
+
+### Added
+
+- Property-based regression tests (`test/eglotx-property-test.el`),
+  algebraic/invariant tests (`test/eglotx-invariant-test.el`), and
+  structural invariant tests (`test/eglotx-structure-test.el`) covering
+  lexical binding, symbol/autoload prefixes, shell/sync-wait restrictions,
+  core/preset separation, hot-path defaults, release metadata, fixture
+  coverage, and documentation links.
+
 ## [0.1.6] - 2026-10-31
 
 ### Fixed
@@ -215,7 +255,8 @@ These fixes address [#4](https://github.com/cxa/eglotx/issues/4), following
   Tailwind-to-Corfu E2E targets.
 - CI checks on Emacs 29.4, 30.2, and the current snapshot build.
 
-[Unreleased]: https://github.com/cxa/eglotx/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/cxa/eglotx/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/cxa/eglotx/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/cxa/eglotx/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/cxa/eglotx/releases/tag/v0.1.5
 [0.1.4]: https://github.com/cxa/eglotx/releases/tag/v0.1.4
